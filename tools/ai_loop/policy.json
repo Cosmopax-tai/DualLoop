@@ -1,0 +1,10 @@
+{
+  "tests": {
+    "bridge-unit": {
+      "argv": ["{python}", "-I", "-X", "utf8", "-B", "-m", "unittest", "discover", "-s", "{control}/tools/ai_loop/tests", "-p", "test_*.py"],
+      "timeout_seconds": 180
+    }
+  },
+  "task_timeout_seconds": 1800,
+  "log_tail_bytes": 65536
+}

@@ -1,0 +1,828 @@
+"""Trusted host controller. No command strings or executable paths come from MCP."""
+from __future__ import annotations
+
+from collections import deque
+from contextlib import AbstractContextManager
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+SOURCE = Path(__file__).resolve().parent
+TERMINAL = {'PASSED', 'FAILED', 'HALTED', 'APPROVED', 'RETRY'}
+PROTECTED = ('.git/', '.agents/', 'tools/ai_loop/', 'AGENTS.md', '.gitignore',
+             '.gitmodules', '.codex/', '.github/', '.env', 'package.json',
+             'package-lock.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'go.sum')
+
+
+class BridgeError(RuntimeError):
+    pass
+
+
+def utf8_env():
+    return {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8', 'GIT_TERMINAL_PROMPT': '0'}
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def atomic_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    with temp.open('w', encoding='utf-8', newline='\n') as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
+
+
+def atomic_json(path, data):
+    atomic_text(path, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+
+
+def read_json(path):
+    path = Path(path)
+    if path.stat().st_size > 2 * 1024 * 1024:
+        raise BridgeError(f'JSON too large: {path.name}')
+    with path.open(encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def git(repo, *args, env=None, check=True):
+    """Single Git gateway: UTF-8, literal paths, no shell, no quoted file names."""
+    literal = [] if args[0] == 'check-ignore' else ['--literal-pathspecs']
+    command = [shutil.which('git') or 'git', '-c', 'core.quotepath=false',
+               '-c', 'i18n.logOutputEncoding=utf-8', *literal, '-C', str(repo), *args]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env={**utf8_env(), **(env or {})}, timeout=60, shell=False)
+    try:
+        stdout = result.stdout.decode('utf-8', errors='strict')
+        stderr = result.stderr.decode('utf-8', errors='strict')
+    except UnicodeDecodeError as exc:
+        raise BridgeError('Git UTF-8 decoding failed; refusing path validation') from exc
+    if check and result.returncode:
+        raise BridgeError(f'Git {args[0]} failed: {stderr.strip()}')
+    return stdout
+
+
+def git_paths(repo, *args):
+    return [p for p in git(repo, *args).split('\0') if p]
+
+
+def below(path, root):
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def no_links(path, root):
+    path, root = Path(path), Path(root)
+    if '..' in path.parts or '..' in root.parts:
+        raise BridgeError('Parent traversal is forbidden')
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise BridgeError('Path is not lexically inside the permitted root') from exc
+    if not below(path, root):
+        raise BridgeError(f'Path escapes root: {path}')
+    current = path
+    while current != root:
+        if current.is_symlink() or (hasattr(current, 'is_junction') and current.is_junction()):
+            raise BridgeError(f'Links/junctions are forbidden: {current}')
+        if current.parent == current:
+            raise BridgeError('Path has no permitted parent')
+        current = current.parent
+
+
+def process_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == 'nt':
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel.OpenProcess(0x100000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 258
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def canonical_path(path):
+    text = str(Path(path).resolve())
+    if text.startswith('\\\\?\\'):
+        text = text[4:]
+    return os.path.normcase(text).rstrip('\\/')
+
+
+def verify_session_metadata(codex_home, session_id, worktree):
+    """Read-only preflight for this installed desktop's native session database."""
+    databases = sorted(Path(codex_home).glob('state_*.sqlite'), reverse=True)
+    for database in databases:
+        try:
+            con = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=2)
+            try:
+                con.execute('PRAGMA query_only=ON')
+                row = con.execute('SELECT cwd, sandbox_policy FROM threads WHERE id=?', (session_id,)).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        if row is None:
+            continue
+        if canonical_path(row[0]) != canonical_path(worktree):
+            raise BridgeError('Desktop session cwd does not match the execution worktree; change it in the desktop UI')
+        try:
+            policy = json.loads(row[1])
+        except (ValueError, TypeError) as exc:
+            raise BridgeError('Unknown desktop permission metadata; cannot verify isolation') from exc
+        if not isinstance(policy, dict) or policy.get('type') != 'workspace-write':
+            raise BridgeError('Desktop session must use workspace-write; unrestricted/read-only sessions are not execution bindings')
+        for root in policy.get('writable_roots', []):
+            if not below(root, worktree):
+                raise BridgeError('Desktop has an additional writable root outside the execution worktree')
+        return {'cwd': str(worktree), 'sandbox_type': policy['type']}
+    raise BridgeError('Cannot find readable desktop session metadata; do not edit the database manually')
+
+
+def normalized_rule(value):
+    if not isinstance(value, str) or not value or '\\' in value or ':' in value:
+        raise BridgeError('Allow/deny paths must be relative POSIX paths')
+    parts = value.rstrip('/').split('/')
+    if any(p in ('', '.', '..') for p in parts) or any(c in value for c in '*?[]\0\r\n'):
+        raise BridgeError(f'Invalid boundary path: {value!r}')
+    return value.casefold()
+
+
+def matches(path, rule):
+    path = path.casefold()
+    return path.startswith(rule) if rule.endswith('/') else path == rule
+
+
+def existing_test(path):
+    name = PurePosixPath(path).name.casefold()
+    parts = {p.casefold() for p in PurePosixPath(path).parts}
+    return bool(parts & {'tests', 'test', '__tests__'} or name.startswith('test_') or
+                re.search(r'(_test\.|\.test\.|\.spec\.)', name))
+
+
+class FileLock(AbstractContextManager):
+    """OS releases this advisory lock even if a worker dies."""
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = self.path.open('a+b')
+        if self.file.tell() == 0:
+            self.file.write(b'0')
+            self.file.flush()
+        self.file.seek(0)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() > deadline:
+                    self.file.close()
+                    raise BridgeError('Controller busy; retry the same request')
+                time.sleep(.02)
+
+    def __exit__(self, *exc):
+        self.file.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+        self.file.close()
+
+
+def run_bounded(argv, cwd, timeout, tail_bytes):
+    """Drain both output streams continuously; retain a bounded tail in memory."""
+    chunks = deque()
+    total = 0
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    process = subprocess.Popen(argv, cwd=cwd, env=utf8_env(), shell=False,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               creationflags=flags, start_new_session=os.name != 'nt')
+
+    def drain():
+        nonlocal total
+        while True:
+            chunk = process.stdout.read(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            while total > tail_bytes and chunks:
+                excess = total - tail_bytes
+                if excess >= len(chunks[0]):
+                    total -= len(chunks.popleft())
+                else:
+                    chunks[0] = chunks[0][excess:]
+                    total -= excess
+        process.stdout.close()
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if os.name == 'nt':
+            # Only the process tree created above is eligible for termination.
+            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=flags, timeout=10)
+        else:
+            import signal
+            os.killpg(process.pid, signal.SIGKILL)
+        process.kill()
+        process.wait(timeout=10)
+    reader.join(timeout=10)
+    if reader.is_alive():
+        raise BridgeError('A child retained the output pipe after process exit')
+    raw = b''.join(chunks)
+    # Logs may contain legacy program encodings; never apply this fallback to paths.
+    text = raw.decode('utf-8', errors='backslashreplace')
+    return {'exit_code': process.returncode, 'timed_out': timed_out, 'tail': text}
+
+
+class Bridge:
+    def __init__(self, repo):
+        self.repo = Path(repo).resolve()
+        self.home = self.repo / '.ai-loop'
+        self.home.mkdir(parents=True, exist_ok=True)
+        no_links(self.home, self.repo)
+        self.board_path = self.home / 'controller.json'
+        self.policy_path = self.repo / 'tools' / 'ai_loop' / 'policy.json'
+        self._children = []
+
+    def lock(self):
+        return FileLock(self.home / 'controller.lock')
+
+    def board(self):
+        return read_json(self.board_path) if self.board_path.exists() else {
+            'paused': False, 'halted': False, 'active': None, 'binding': None, 'rounds': {}}
+
+    def policy(self):
+        data = read_json(self.policy_path)
+        if not isinstance(data.get('tests'), dict):
+            raise BridgeError('Policy needs a tests map')
+        return data
+
+    def create_worktree(self, name):
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', name):
+            raise BridgeError('Worktree name must be lowercase letters, digits and hyphens')
+        git(self.repo, 'rev-parse', '--verify', 'HEAD')
+        path = self.home / 'worktrees' / name
+        if path.exists():
+            raise BridgeError('Worktree path already exists; reuse it explicitly')
+        ignored = git(self.repo, 'check-ignore', '--', str(self.home)).strip()
+        if not ignored:
+            raise BridgeError('.ai-loop must be ignored before creating a worktree')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        no_links(path.parent, self.repo)
+        git(self.repo, 'worktree', 'add', '-b', 'ai-loop/' + name, str(path))
+        template = self.repo / 'tools' / 'ai_loop' / 'templates' / 'STATE.md'
+        if template.exists():
+            atomic_text(path / '.ai-loop' / 'STATE.md', template.read_text(encoding='utf-8'))
+        return {'worktree': str(path), 'branch': 'ai-loop/' + name,
+                'instruction': 'Open this same path in both desktop apps, then bind a dedicated session.'}
+
+    def bind(self, worktree, session_id, *, check_session=True, queue_argv=None):
+        """Human-only setup. check_session/queue_argv are never exposed through MCP."""
+        try:
+            session_id = str(uuid.UUID(session_id))
+        except (ValueError, TypeError) as exc:
+            raise BridgeError('Session must be an exact UUID') from exc
+        worktree = Path(worktree).resolve()
+        if not below(worktree, self.home / 'worktrees'):
+            raise BridgeError('Use a worktree created beneath this controller .ai-loop/worktrees')
+        no_links(worktree, self.repo)
+        common = git(self.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+        other = git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+        if Path(common).resolve() != Path(other).resolve() or not (worktree / '.git').is_file():
+            raise BridgeError('Target is not an isolated linked worktree of this repository')
+        if git(worktree, 'status', '--porcelain', '--untracked-files=all').strip():
+            raise BridgeError('Worktree must be clean at binding')
+        codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').resolve()
+        if check_session:
+            index = codex_home / 'session_index.jsonl'
+            found = False
+            if index.exists():
+                with index.open(encoding='utf-8') as stream:
+                    for line in stream:
+                        try:
+                            found |= json.loads(line).get('id') == session_id
+                        except json.JSONDecodeError:
+                            continue
+            if not found:
+                raise BridgeError('Session is absent from this Windows CODEX_HOME index')
+            verify_session_metadata(codex_home, session_id, worktree)
+        if queue_argv is None:
+            executable = shutil.which('codex.exe')
+            if not executable:
+                raise BridgeError('Native codex.exe not found; .cmd/Shell wrappers are not used')
+            queue_argv = [str(Path(executable).resolve())]
+        with self.lock():
+            board = self.board()
+            if board['active']:
+                raise BridgeError('Cannot rebind an active round')
+            board['binding'] = {'worktree': str(worktree), 'session_id': session_id,
+                                'codex_home': str(codex_home), 'queue_argv': queue_argv,
+                                'verify_session': check_session}
+            atomic_json(self.board_path, board)
+        return {'bound': True, 'worktree': str(worktree), 'session_id': session_id,
+                'codex_home': str(codex_home), 'desktop_cwd_requires_smoke_verification': True}
+
+    def run_path(self, run_id):
+        try:
+            run_id = str(uuid.UUID(run_id))
+        except (ValueError, TypeError) as exc:
+            raise BridgeError('Invalid run_id') from exc
+        return self.home / 'runs' / run_id / 'state.json'
+
+    def get_run(self, run_id):
+        path = self.run_path(run_id)
+        no_links(path, self.repo)
+        if not path.exists():
+            raise BridgeError('Unknown run_id')
+        return read_json(path)
+
+    def save_run(self, state):
+        state['updated_at'] = time.time()
+        atomic_json(self.run_path(state['run_id']), state)
+
+    def trusted_hashes(self):
+        files = list(SOURCE.glob('*.py')) + [self.policy_path]
+        return {str(p): digest(p) for p in files if p.is_file()}
+
+    def dispatch(self, task_path, round, session_id):
+        if type(round) is not int or not 1 <= round <= 3:
+            raise BridgeError('round must be 1, 2, or 3')
+        task_path = Path(task_path)
+        if not task_path.is_absolute():
+            task_path = self.repo / task_path
+        no_links(task_path, self.home)
+        if task_path.suffix != '.md' or task_path.stat().st_size > 65536:
+            raise BridgeError('Task must be a Markdown file <= 64 KiB under controller .ai-loop')
+        text = task_path.read_text(encoding='utf-8')
+        header = re.match(r'\s*```json\s*\n(.*?)\n```', text, re.DOTALL)
+        if not header:
+            raise BridgeError('Task must start with a fenced JSON manifest')
+        try:
+            task = json.loads(header.group(1))
+        except json.JSONDecodeError as exc:
+            raise BridgeError('Invalid task JSON') from exc
+        expected = {'task_id', 'mode', 'allow_paths', 'deny_paths', 'test_ids', 'skills'}
+        if set(task) != expected:
+            raise BridgeError('Task fields must be exactly: ' + ', '.join(sorted(expected)))
+        if not isinstance(task['task_id'], str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', task['task_id']):
+            raise BridgeError('Invalid task_id')
+        if task['mode'] not in ('code', 'smoke'):
+            raise BridgeError('mode must be code or smoke')
+        for key in ('allow_paths', 'deny_paths', 'test_ids', 'skills'):
+            if not isinstance(task[key], list) or not all(isinstance(v, str) for v in task[key]):
+                raise BridgeError(f'{key} must be a string list')
+        if task['mode'] == 'code' and not task['allow_paths']:
+            raise BridgeError('Code tasks require an explicit allowlist')
+        task['allow_paths'] = [normalized_rule(p) for p in task['allow_paths']]
+        task['deny_paths'] = [normalized_rule(p) for p in task['deny_paths']]
+        policy = self.policy()
+        if not task['test_ids'] or any(t not in policy['tests'] for t in task['test_ids']):
+            raise BridgeError('test_ids must contain only trusted policy test IDs')
+        for skill in task['skills']:
+            if not re.fullmatch(r'\$[\w:-]+', skill):
+                raise BridgeError('Skills must be explicit $skill-name references')
+        request_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        key = f"{task['task_id']}:{round}"
+        with self.lock():
+            board = self.board()
+            if key in board['rounds']:
+                old = self.get_run(board['rounds'][key])
+                if old['request_sha256'] != request_hash or old['session_id'] != session_id:
+                    raise BridgeError('Idempotency key reused with different task/session')
+                return self.public(old)
+            if board['paused'] or board['halted'] or board['active']:
+                raise BridgeError('Controller is paused, halted, or has a round awaiting review')
+            binding = board['binding']
+            if not binding or session_id != binding['session_id']:
+                raise BridgeError('Session does not match the human binding')
+            if binding.get('verify_session'):
+                verify_session_metadata(Path(binding['codex_home']), session_id, binding['worktree'])
+            if round > 1:
+                prev_id = board['rounds'].get(f"{task['task_id']}:{round - 1}")
+                if not prev_id or self.get_run(prev_id)['phase'] != 'RETRY':
+                    raise BridgeError('Previous round requires an explicit retry review')
+            elif any(k.startswith(task['task_id'] + ':') for k in board['rounds']):
+                raise BridgeError('Task already has history')
+            worktree = Path(binding['worktree'])
+            if git(worktree, 'status', '--porcelain', '--untracked-files=all').strip() and round == 1:
+                raise BridgeError('First round requires a clean worktree')
+            run_id = str(uuid.uuid4())
+            output = worktree / '.ai-loop' / 'runs' / run_id
+            no_links(output, worktree)
+            output.mkdir(parents=True)
+            base = git(worktree, 'rev-parse', 'HEAD').strip()
+            tracked = git_paths(worktree, 'ls-files', '-z')
+            previous = self.get_run(prev_id) if round > 1 else None
+            protected_tests = previous['protected_tests'] if previous else {
+                p: digest(worktree / p) for p in tracked if existing_test(p)}
+            state = {**task, 'run_id': run_id, 'round': round, 'session_id': session_id,
+                     'request_sha256': request_hash, 'worktree': str(worktree),
+                     'output_dir': str(output), 'base_head': previous['base_head'] if previous else base,
+                     'protected_tests': protected_tests, 'trusted_hashes': self.trusted_hashes(),
+                     'phase': 'DISPATCHING', 'reason': '', 'tests': [], 'created_at': time.time(),
+                     'deadline': time.time() + policy.get('task_timeout_seconds', 1800),
+                     'usage': {'codex': {'tokens': None, 'cost': None, 'source': 'unavailable'},
+                               'antigravity': {'tokens': None, 'cost': None, 'source': 'unavailable'}}}
+            state['dispatch_fingerprint'] = self.working_fingerprint(state)
+            protocol = self.protocol(state)
+            target = output / f'round-{round}-task.md'
+            atomic_text(target, text + '\n\n' + protocol)
+            state['task_sha256'] = digest(target)
+            state['ignored_baseline'] = self.ignored_files(state)
+            # Trusted copies survive accidental/hostile edits of the execution folder.
+            run_dir = self.run_path(run_id).parent
+            atomic_text(run_dir / f'round-{round}-task.md', target.read_text(encoding='utf-8'))
+            self.save_run(state)
+            board['rounds'][key] = run_id
+            board['active'] = run_id
+            atomic_json(self.board_path, board)
+        self.launch(run_id, 'dispatch')
+        return self.public(self.get_run(run_id))
+
+    def protocol(self, state):
+        n = state['round']
+        return f'''## 固定完工协议（必须执行）
+- 你的执行目录必须是 `{state['worktree']}`。只修改清单授权范围；smoke 不修改任何受 Git 管理的文件。
+- 先读取此目录 AGENTS.md 和 .ai-loop/STATE.md；按需显式调用任务中的 $技能名。
+- 不自行 commit、push、merge、修改桥接/策略/规则、既有测试、删除文件或运行任意验收命令。
+- 这是桌面执行任务；在当前桌面会话中完成，不要启动另一个 CLI agent。
+- 将工作摘要写到本任务旁 `round-{n}-result.md`（UTF-8）。遇到阻塞也写摘要，明确标为 BLOCKED。
+- 最后计算本任务文件和摘要的 SHA-256，写 `round-{n}.done` JSON；先写临时文件再原子替换。
+- JSON 字段：run_id="{state['run_id']}"，round={n}，session_id="{state['session_id']}"，
+  worktree="{state['worktree']}"，task_sha256=本任务 SHA-256，result_sha256=摘要 SHA-256。
+- .done 只表示交回控制权，不表示测试通过。写完后停止修改，等待审查端决定。
+'''
+
+    def launch(self, run_id, operation):
+        token = str(uuid.uuid4())
+        with self.lock():
+            state = self.get_run(run_id)
+            timeout = 60
+            if operation == 'verify':
+                policy = self.policy()
+                timeout = 120 + sum(policy['tests'][t].get('timeout_seconds', 300) for t in state['test_ids'])
+            state.update(worker_token=token, worker_pid=None, worker_started_at=time.time(),
+                         worker_deadline=time.time() + timeout, worker_operation=operation)
+            self.save_run(state)
+        log_path = self.run_path(run_id).parent / (operation + '-worker.log')
+        flags = (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else 0
+        try:
+            with log_path.open('ab') as log:
+                process = subprocess.Popen([sys.executable, '-X', 'utf8', '-B', str(SOURCE / 'worker.py'),
+                                            '--repo', str(self.repo), '--run-id', run_id,
+                                            '--operation', operation, '--token', token],
+                                           cwd=self.repo, env=utf8_env(), stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=log, shell=False, creationflags=flags,
+                                           start_new_session=os.name != 'nt')
+        except OSError as exc:
+            self.finalize(state, 'HALTED', 'worker spawn failure: ' + str(exc), [], [str(exc)], '')
+            return
+        with self.lock():
+            state = self.get_run(run_id)
+            if state.get('worker_token') == token:
+                state['worker_pid'] = process.pid
+                self.save_run(state)
+        self._children.append(process)
+        threading.Thread(target=process.wait, daemon=True).start()
+
+    def validate_done(self, state):
+        if time.time() > state['deadline'] and not state.get('received_at'):
+            raise BridgeError('Completion deadline expired before trusted receipt')
+        output = Path(state['output_dir'])
+        n = state['round']
+        done = output / f'round-{n}.done'
+        result = output / f'round-{n}-result.md'
+        task = output / f'round-{n}-task.md'
+        if not done.exists():
+            return False
+        for path in (done, result, task):
+            no_links(path, Path(state['worktree']))
+            if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+                raise BridgeError('Completion artifact missing or oversized')
+        data = read_json(done)
+        fields = {'run_id', 'round', 'session_id', 'task_sha256', 'result_sha256', 'worktree'}
+        if not isinstance(data, dict) or set(data) != fields:
+            raise BridgeError('Invalid .done fields')
+        for key in ('run_id', 'round', 'session_id', 'task_sha256'):
+            if type(data[key]) is not type(state[key]) or data[key] != state[key]:
+                raise BridgeError(f'Completion {key} mismatch')
+        if Path(data['worktree']).resolve() != Path(state['worktree']).resolve():
+            raise BridgeError('Completion worktree mismatch')
+        if digest(task) != state['task_sha256'] or digest(result) != data['result_sha256']:
+            raise BridgeError('Completion artifact hash mismatch')
+        return True
+
+    def public(self, state):
+        keys = ('run_id', 'round', 'task_id', 'phase', 'reason', 'worktree', 'output_dir',
+                'tests', 'checkpoint', 'worker_pid', 'usage', 'changes', 'violations')
+        return {k: state[k] for k in keys if k in state}
+
+    def poll(self, run_id):
+        abort = False
+        with self.lock():
+            state = self.get_run(run_id)
+            if state['phase'] == 'WAITING':
+                try:
+                    if self.validate_done(state):
+                        state['phase'] = 'READY'
+                        state['received_at'] = time.time()
+                        self.save_run(state)
+                except (BridgeError, ValueError, OSError) as exc:
+                    state.update(phase='FINALIZING', reason='Invalid completion signal: ' + str(exc))
+                    self.save_run(state)
+                    board = self.board()
+                    board['halted'] = True
+                    atomic_json(self.board_path, board)
+                    abort = True
+            if not abort and state['phase'] in ('DISPATCHING', 'VERIFYING', 'FINALIZING'):
+                age = time.time() - state.get('worker_started_at', time.time())
+                dead = age > 2 and not process_alive(state.get('worker_pid'))
+                expired = time.time() > state.get('worker_deadline', float('inf'))
+                if dead or expired:
+                    state.update(phase='FINALIZING', reason='Background worker expired or exited unexpectedly')
+                    self.save_run(state)
+                    board = self.board()
+                    board['halted'] = True
+                    atomic_json(self.board_path, board)
+                    abort = True
+                if state['phase'] == 'WAITING' and time.time() > state['deadline']:
+                    state.update(phase='FINALIZING', reason='Desktop timeout: inspect approval prompts and use Stop before recovery')
+                    self.save_run(state)
+                    board = self.board()
+                    board['halted'] = True
+                    atomic_json(self.board_path, board)
+                    abort = True
+        if abort:
+            self.launch(run_id, 'abort')
+        return self.public(self.get_run(run_id))
+
+    def wait(self, run_id, seconds=10):
+        if type(seconds) not in (int, float) or not 0 <= seconds <= 15:
+            raise BridgeError('wait seconds must be between 0 and 15')
+        deadline = time.monotonic() + seconds
+        while True:
+            state = self.poll(run_id)
+            if state['phase'] not in ('DISPATCHING', 'WAITING', 'VERIFYING', 'FINALIZING') or time.monotonic() >= deadline:
+                return state
+            time.sleep(min(.2, max(0, deadline - time.monotonic())))
+
+    def verify_and_report(self, run_id):
+        with self.lock():
+            state = self.get_run(run_id)
+            if state['phase'] in TERMINAL or state['phase'] in ('VERIFYING', 'FINALIZING'):
+                return self.public(state)
+            if state['phase'] not in ('WAITING', 'READY') or not self.validate_done(state):
+                raise BridgeError('No valid completion signal yet')
+            state['phase'] = 'VERIFYING'
+            state['received_at'] = state.get('received_at') or time.time()
+            self.save_run(state)
+        self.launch(run_id, 'verify')
+        return self.public(self.get_run(run_id))
+
+    def inspect_changes(self, state):
+        worktree = Path(state['worktree'])
+        staged = set(git_paths(worktree, 'diff', '--cached', '--name-only', '-z', '--no-renames', state['base_head'], '--'))
+        changes = sorted(set(git_paths(worktree, 'diff', '--name-only', '-z', '--no-renames', state['base_head'], '--')) | staged |
+                         set(git_paths(worktree, 'diff', '--name-only', '-z', '--no-renames', '--')) |
+                         set(git_paths(worktree, 'ls-files', '--others', '--exclude-standard', '-z')))
+        violations = []
+        if git(worktree, 'rev-parse', 'HEAD').strip() != state['base_head']:
+            violations.append('HEAD changed outside trusted controller')
+        for name, expected in state['trusted_hashes'].items():
+            if not Path(name).is_file() or digest(name) != expected:
+                violations.append('trusted host file changed: ' + name)
+        for name, expected in state['protected_tests'].items():
+            path = worktree / name
+            if not path.is_file() or digest(path) != expected or name in staged:
+                violations.append('existing test changed: ' + name)
+        ignored = self.ignored_files(state)
+        for name in set(ignored) | set(state.get('ignored_baseline', {})):
+            if ignored.get(name) != state.get('ignored_baseline', {}).get(name):
+                violations.append('ignored file changed outside this round protocol: ' + name)
+        for name in changes:
+            path = worktree / name
+            try:
+                no_links(path, worktree)
+            except BridgeError as exc:
+                violations.append(str(exc))
+            if state['mode'] == 'smoke':
+                violations.append('smoke must leave zero tracked/untracked changes: ' + name)
+            elif not any(matches(name, r) for r in state['allow_paths']):
+                violations.append('outside allowlist: ' + name)
+            if any(matches(name, r.casefold()) for r in PROTECTED) or any(matches(name, r) for r in state['deny_paths']):
+                violations.append('protected/denied path: ' + name)
+            if not path.exists():
+                violations.append('deletion requires human intervention: ' + name)
+        task = Path(state['output_dir']) / f"round-{state['round']}-task.md"
+        if not task.is_file() or digest(task) != state['task_sha256']:
+            violations.append('execution task changed')
+        return changes, violations
+
+    def ignored_files(self, state):
+        root = Path(state['worktree'])
+        output = Path(state['output_dir'])
+        n = state['round']
+        result = {}
+        for name in git_paths(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'):
+            path = root / name
+            if path.parent == output and (path.name in (f'round-{n}-result.md', f'round-{n}.done',
+                    f'round-{n}-test.log', f'round-{n}-diff.patch', f'round-{n}-report.md') or
+                    re.fullmatch(rf'round-{n}(?:-result\.md|\.done)(?:\.[0-9a-f-]+)?\.tmp', path.name)):
+                continue
+            no_links(path, root)
+            if path.is_file():
+                result[name] = digest(path)
+        return result
+
+    def checkpoint(self, state, changes, violations):
+        """Private ref + separate index: never alter user index, branch, or unsafe files."""
+        index = self.run_path(state['run_id']).parent / 'checkpoint.index'
+        env = {'GIT_INDEX_FILE': str(index)}
+        worktree = Path(state['worktree'])
+        git(worktree, 'read-tree', state['base_head'], env=env)
+        safe_changes = [] if violations else changes
+        if safe_changes:
+            git(worktree, 'add', '--', *safe_changes, env=env)
+        patch = git(worktree, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv',
+                    state['base_head'], '--', env=env)
+        if violations:
+            patch = git(worktree, 'diff', '--binary', '--no-ext-diff', '--no-textconv', state['base_head'], '--')
+            patch += '\n# Untracked paths (not committed on a violation):\n' + '\n'.join(changes) + '\n'
+        tree = git(worktree, 'write-tree', env=env).strip()
+        commit = git(worktree, 'commit-tree', tree, '-p', state['base_head'], '-m',
+                     f"ai-loop checkpoint {state['run_id']} round {state['round']}").strip()
+        git(worktree, 'update-ref', 'refs/ai-loop/checkpoints/' + state['run_id'], commit)
+        return commit, patch
+
+    def working_fingerprint(self, state):
+        """Pin the exact source bytes tested, not merely a list of changed names."""
+        worktree = Path(state['worktree'])
+        hasher = hashlib.sha256()
+        hasher.update(git(worktree, 'diff', '--binary', '--no-ext-diff', '--no-textconv',
+                          state['base_head'], '--').encode('utf-8'))
+        hasher.update(git(worktree, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv',
+                          state['base_head'], '--').encode('utf-8'))
+        for name in sorted(git_paths(worktree, 'ls-files', '--others', '--exclude-standard', '-z')):
+            no_links(worktree / name, worktree)
+            hasher.update(name.encode('utf-8') + b'\0')
+            hasher.update((worktree / name).read_bytes())
+        return hasher.hexdigest()
+
+    def finalize(self, state, phase, reason, changes, violations, test_log):
+        current = self.get_run(state['run_id'])
+        if current.get('worker_token') != state.get('worker_token'):
+            return
+        state.update(phase=phase, reason=reason, changes=changes, violations=violations)
+        try:
+            state['checkpoint'], patch = self.checkpoint(state, changes, violations)
+        except (BridgeError, OSError) as exc:
+            state.update(phase='HALTED', reason=reason + '; checkpoint failed: ' + str(exc))
+            patch = '# Checkpoint unavailable; preserve this worktree for manual inspection.\n'
+        n = state['round']
+        output = Path(state['output_dir'])
+        result = output / f'round-{n}-result.md'
+        try:
+            no_links(result, Path(state['worktree']))
+            if result.stat().st_size > 2 * 1024 * 1024:
+                raise BridgeError('Executor result exceeds limit')
+            summary = result.read_text(encoding='utf-8')
+        except (OSError, ValueError, BridgeError) as exc:
+            summary = 'No safe executor summary available: ' + str(exc) + '\nController: ' + state['reason'] + '\n'
+        fingerprint_text = '\n'.join([reason, *[str(t['exit_code']) + ':' + t.get('tail', '') for t in state['tests'] if t['exit_code'] != 0 or t['timed_out']]])
+        fingerprint_text = re.sub(r'\b[0-9a-f]{8}-[0-9a-f-]{27,}\b|\b\d+(?:\.\d+)?\b', '<value>', fingerprint_text.casefold())
+        state['failure_text'] = fingerprint_text[-8192:] if state['phase'] != 'PASSED' else ''
+        with self.lock():
+            board = self.board()
+            if state['phase'] == 'FAILED':
+                previous_id = board['rounds'].get(f"{state['task_id']}:{n - 1}")
+                previous = self.get_run(previous_id) if previous_id else {}
+                old_error = previous.get('failure_text', '')
+                repeated = bool(old_error and difflib.SequenceMatcher(None, old_error, state['failure_text']).ratio() >= .90)
+                if n >= 3 or repeated:
+                    state.update(phase='HALTED', reason='repeated failure' if repeated else 'three rounds exhausted')
+        report = f"# Round {n} report\n\nRun: `{state['run_id']}`\n\nStatus: **{state['phase']}**\n\n{state['reason']}\n\n"
+        report += f"Checkpoint: `{state.get('checkpoint', 'unavailable')}` (private ref; branch HEAD unchanged)\n\n"
+        report += 'Changed files:\n' + ('\n'.join('- `' + p + '`' for p in changes) or '- none') + '\n\n'
+        report += 'Violations:\n' + ('\n'.join('- ' + v for v in violations) or '- none') + '\n\n'
+        report += 'Host tests:\n' + ('\n'.join(f"- {t['id']}: exit={t['exit_code']}, timeout={t['timed_out']}" for t in state['tests']) or '- not run') + '\n\n'
+        report += 'Usage: Codex and Antigravity tracked separately; token/cost values unavailable unless supplied by a verified source.\n'
+        canonical = self.run_path(state['run_id']).parent
+        originals = [('result.md', summary), ('test.log', test_log), ('diff.patch', patch), ('report.md', report)]
+        for suffix, content in originals:
+            atomic_text(canonical / f'round-{n}-{suffix}', content)
+        state['mirror_errors'] = []
+        for suffix, content in originals:
+            target = output / f'round-{n}-{suffix}'
+            try:
+                no_links(target, Path(state['worktree']))
+                atomic_text(target, content)
+            except (OSError, ValueError, BridgeError) as exc:
+                state['mirror_errors'].append(str(exc))
+        # Terminal status is published only after every artifact is durable.
+        with self.lock():
+            board = self.board()
+            if self.get_run(state['run_id']).get('worker_token') != state.get('worker_token'):
+                return
+            if state['phase'] == 'HALTED':
+                board['halted'] = True
+            self.save_run(state)
+            atomic_json(self.board_path, board)
+
+    def review(self, run_id, decision, note=''):
+        if decision not in ('approve', 'retry', 'halt') or not isinstance(note, str) or len(note) > 4000:
+            raise BridgeError('Invalid review decision/note')
+        with self.lock():
+            state = self.get_run(run_id)
+            board = self.board()
+            if state['phase'] == 'APPROVED' and decision == 'approve':
+                return self.public(state)
+            if state['phase'] not in ('PASSED', 'FAILED', 'HALTED'):
+                raise BridgeError('Wait for verification before review')
+            if decision == 'approve' and state['phase'] != 'PASSED':
+                raise BridgeError('Cannot approve failed verification')
+            if decision == 'approve':
+                _, violations = self.inspect_changes(state)
+                if violations or self.working_fingerprint(state) != state.get('verified_fingerprint'):
+                    raise BridgeError('Worktree changed after verification; cannot approve stale evidence')
+            if decision == 'retry' and (state['phase'] == 'HALTED' or state['round'] >= 3):
+                raise BridgeError('Circuit breaker requires human recovery')
+            state['phase'] = {'approve': 'APPROVED', 'retry': 'RETRY', 'halt': 'HALTED'}[decision]
+            state['review_note'] = note
+            if decision == 'halt':
+                board['halted'] = True
+            else:
+                board['active'] = None
+            self.save_run(state)
+            atomic_json(self.board_path, board)
+        return self.public(state)
+
+    def pause(self):
+        with self.lock():
+            board = self.board()
+            board['paused'] = True
+            atomic_json(self.board_path, board)
+        return {'paused': True, 'instruction': 'Use the Codex desktop Stop button to interrupt current generation.'}
+
+    def resume(self):
+        with self.lock():
+            board = self.board()
+            if board['halted']:
+                raise BridgeError('A safety halt cannot be cleared by MCP; inspect and recover manually')
+            board['paused'] = False
+            atomic_json(self.board_path, board)
+        return {'paused': False}
+
+    def status(self):
+        board = self.board()
+        binding = board['binding']
+        return {'paused': board['paused'], 'halted': board['halted'], 'active': board['active'],
+                'binding': {k: binding[k] for k in ('worktree', 'session_id', 'codex_home')} if binding else None,
+                'rounds': board['rounds']}
