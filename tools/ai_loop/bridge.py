@@ -1,15 +1,12 @@
 """JSON-RPC MCP over stdio, plus explicit human-only setup commands."""
 import argparse
-import inspect
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import time
-import traceback
 
-from core import Bridge, BridgeError, SOURCE, atomic_json, atomic_text, git, read_json
+from core import Bridge, BridgeError, atomic_json, atomic_text, git, read_json
 
 
 TOOLS = {
@@ -49,20 +46,44 @@ def call_tool(bridge, name, arguments):
     return getattr(bridge, name)(**arguments)
 
 
+def _read_stdin_line():
+    if hasattr(sys.stdin, 'buffer'):
+        raw = sys.stdin.buffer.readline()
+        if not raw:
+            return ''
+        if len(raw) > 128 * 1024:
+            raise BridgeError('Request too large')
+        return raw.decode('utf-8', errors='strict')
+    line = sys.stdin.readline()
+    if not line:
+        return ''
+    if len(line.encode('utf-8')) > 128 * 1024:
+        raise BridgeError('Request too large')
+    return line
+
+
 def serve(bridge):
-    for line in sys.stdin:
+    while True:
         request = None
         try:
-            if len(line.encode('utf-8')) > 128 * 1024:
-                raise BridgeError('Request too large')
+            line = _read_stdin_line()
+            if not line:
+                break
             request = json.loads(line)
             if not isinstance(request, dict) or request.get('jsonrpc') != '2.0':
                 raise BridgeError('Invalid JSON-RPC request')
             method = request.get('method')
             if 'id' not in request:
                 continue
+            raw_params = request.get('params')
+            if raw_params is None:
+                params = {}
+            elif isinstance(raw_params, dict):
+                params = raw_params
+            else:
+                raise BridgeError('Invalid JSON-RPC params')
             if method == 'initialize':
-                requested = request.get('params', {}).get('protocolVersion', '2024-11-05')
+                requested = params.get('protocolVersion', '2024-11-05')
                 supported = {'2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'}
                 result = {'protocolVersion': requested if requested in supported else '2024-11-05',
                           'capabilities': {'tools': {'listChanged': False}},
@@ -76,9 +97,10 @@ def serve(bridge):
                         'additionalProperties': False}}
                     for name, (description, properties, required) in TOOLS.items()]}
             elif method == 'tools/call':
-                params = request.get('params', {})
+                raw_args = params.get('arguments')
+                arguments = {} if raw_args is None else raw_args
                 try:
-                    payload = call_tool(bridge, params.get('name'), params.get('arguments', {}))
+                    payload = call_tool(bridge, params.get('name'), arguments)
                     result = {'content': [{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False)}], 'isError': False}
                 except (BridgeError, OSError, ValueError, TypeError) as exc:
                     result = {'content': [{'type': 'text', 'text': str(exc)}], 'isError': True}
@@ -87,7 +109,7 @@ def serve(bridge):
                                   'error': {'code': -32601, 'message': 'Method not found'}}), flush=True)
                 continue
             response = {'jsonrpc': '2.0', 'id': request['id'], 'result': result}
-        except (ValueError, BridgeError, TypeError) as exc:
+        except (ValueError, BridgeError, TypeError, UnicodeError) as exc:
             response = {'jsonrpc': '2.0', 'id': request.get('id') if isinstance(request, dict) else None,
                         'error': {'code': -32600, 'message': str(exc)}}
         print(json.dumps(response, ensure_ascii=False), flush=True)

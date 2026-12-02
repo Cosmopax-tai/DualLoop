@@ -21,7 +21,7 @@ if ($Action -eq 'start') {
     $requestDir = Join-Path $repoRoot '.ai-loop/requests'
     New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
     $requestPath = Join-Path $requestDir 'create-worktree.json'
-    @{ name = $Name } | ConvertTo-Json | Set-Content -LiteralPath $requestPath -Encoding utf8NoBOM
+    [System.IO.File]::WriteAllText($requestPath, (@{ name = $Name } | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
     & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call worktree-create --request $requestPath
     if ($LASTEXITCODE -ne 0) { throw 'Worktree creation failed' }
     $worktreePath = Join-Path $repoRoot ".ai-loop/worktrees/$Name"

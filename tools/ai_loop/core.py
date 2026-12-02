@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
 import sqlite3
@@ -140,6 +141,53 @@ def canonical_path(path):
     return os.path.normcase(text).rstrip('\\/')
 
 
+def find_native_codex():
+    """Locate native codex.exe on PATH or inside npm's platform vendor package; never return .cmd/Shell wrappers."""
+    executable = shutil.which('codex.exe')
+    if executable:
+        return str(Path(executable).resolve())
+    if os.name == 'nt':
+        machine = platform.machine().casefold()
+        pkg, triple = (('codex-win32-arm64', 'aarch64-pc-windows-msvc')
+                       if machine in ('arm64', 'aarch64')
+                       else ('codex-win32-x64', 'x86_64-pc-windows-msvc'))
+        roots = []
+        for name in ('codex.cmd', 'codex'):
+            wrapper = shutil.which(name)
+            if wrapper:
+                roots.append(Path(wrapper).resolve().parent)
+        if os.environ.get('APPDATA'):
+            roots.append(Path(os.environ['APPDATA']) / 'npm')
+        seen = set()
+        for root in roots:
+            key = canonical_path(root)
+            if key in seen:
+                continue
+            seen.add(key)
+            for candidate in (
+                root / 'node_modules' / '@openai' / 'codex' / 'node_modules' / '@openai' / pkg / 'vendor' / triple / 'bin' / 'codex.exe',
+                root / 'node_modules' / '@openai' / pkg / 'vendor' / triple / 'bin' / 'codex.exe',
+                root / 'node_modules' / '@openai' / 'codex' / 'vendor' / triple / 'bin' / 'codex.exe',
+            ):
+                if candidate.is_file() and candidate.suffix.casefold() == '.exe':
+                    return str(candidate.resolve())
+    raise BridgeError('Native codex.exe not found; .cmd/Shell wrappers are not used')
+
+
+def is_session_visualization_dir(codex_home, session_id, candidate):
+    """Allow Codex desktop's per-session visualization output directory under CODEX_HOME/visualizations."""
+    if not candidate or '..' in Path(candidate).parts:
+        return False
+    vis_root = (Path(codex_home) / 'visualizations').resolve()
+    try:
+        rel = Path(candidate).resolve().relative_to(vis_root)
+    except ValueError:
+        return False
+    return (len(rel.parts) == 4 and bool(re.fullmatch(r'\d{4}', rel.parts[0]))
+            and bool(re.fullmatch(r'\d{2}', rel.parts[1])) and bool(re.fullmatch(r'\d{2}', rel.parts[2]))
+            and rel.parts[3].casefold() == session_id.casefold())
+
+
 def verify_session_metadata(codex_home, session_id, worktree):
     """Read-only preflight for this installed desktop's native session database."""
     databases = sorted(Path(codex_home).glob('state_*.sqlite'), reverse=True)
@@ -161,6 +209,25 @@ def verify_session_metadata(codex_home, session_id, worktree):
             policy = json.loads(row[1])
         except (ValueError, TypeError) as exc:
             raise BridgeError('Unknown desktop permission metadata; cannot verify isolation') from exc
+        if isinstance(policy, dict) and policy.get('type') == 'managed':
+            fs = policy.get('file_system', {})
+            if fs.get('type') != 'restricted':
+                raise BridgeError('Managed profile does not restrict filesystem writes')
+            workspace_write = False
+            for entry in fs.get('entries', []):
+                if entry.get('access') != 'write':
+                    continue
+                path = entry.get('path', {})
+                if path.get('type') == 'special' and path.get('value', {}).get('kind') in ('tmpdir', 'slash_tmp'):
+                    continue
+                if path.get('type') == 'path' and is_session_visualization_dir(codex_home, session_id, path.get('path', '')):
+                    continue
+                if path.get('type') != 'path' or not below(path.get('path', ''), worktree):
+                    raise BridgeError('Managed profile permits writes outside the execution worktree')
+                workspace_write |= canonical_path(path['path']) == canonical_path(worktree)
+            if not workspace_write:
+                raise BridgeError('Managed profile does not grant execution-worktree writes')
+            return {'cwd': str(worktree), 'sandbox_type': 'workspace-write', 'profile_format': 'managed'}
         if not isinstance(policy, dict) or policy.get('type') != 'workspace-write':
             raise BridgeError('Desktop session must use workspace-write; unrestricted/read-only sessions are not execution bindings')
         for root in policy.get('writable_roots', []):
@@ -355,10 +422,7 @@ class Bridge:
                 raise BridgeError('Session is absent from this Windows CODEX_HOME index')
             verify_session_metadata(codex_home, session_id, worktree)
         if queue_argv is None:
-            executable = shutil.which('codex.exe')
-            if not executable:
-                raise BridgeError('Native codex.exe not found; .cmd/Shell wrappers are not used')
-            queue_argv = [str(Path(executable).resolve())]
+            queue_argv = [find_native_codex()]
         with self.lock():
             board = self.board()
             if board['active']:
@@ -392,47 +456,76 @@ class Bridge:
         files = list(SOURCE.glob('*.py')) + [self.policy_path]
         return {str(p): digest(p) for p in files if p.is_file()}
 
+    def resolve_task_path(self, raw_path, binding):
+        raw = Path(raw_path)
+        if '..' in raw.parts:
+            raise BridgeError('Parent traversal is forbidden')
+        worktrees_root = self.home / 'worktrees'
+        wt_requests = (Path(binding['worktree']) / '.ai-loop' / 'requests') if binding else None
+        in_ctrl_ailoop = lambda p: below(p, self.home) and not below(p, worktrees_root)
+        if raw.is_absolute():
+            if in_ctrl_ailoop(raw):
+                no_links(raw, self.home)
+                return raw
+            if wt_requests and below(raw, wt_requests):
+                no_links(raw, wt_requests)
+                return raw
+            raise BridgeError('Task must be under controller .ai-loop or bound worktree .ai-loop/requests')
+        cand_ctrl = self.repo / raw
+        cand_wt = (Path(binding['worktree']) / raw) if binding else None
+        if in_ctrl_ailoop(cand_ctrl) and cand_ctrl.exists():
+            no_links(cand_ctrl, self.home)
+            return cand_ctrl
+        if cand_wt and wt_requests and below(cand_wt, wt_requests) and cand_wt.exists():
+            no_links(cand_wt, wt_requests)
+            return cand_wt
+        if in_ctrl_ailoop(cand_ctrl):
+            no_links(cand_ctrl, self.home)
+            return cand_ctrl
+        if cand_wt and wt_requests and below(cand_wt, wt_requests):
+            no_links(cand_wt, wt_requests)
+            return cand_wt
+        raise BridgeError('Task must be under controller .ai-loop or bound worktree .ai-loop/requests')
+
     def dispatch(self, task_path, round, session_id):
         if type(round) is not int or not 1 <= round <= 3:
             raise BridgeError('round must be 1, 2, or 3')
-        task_path = Path(task_path)
-        if not task_path.is_absolute():
-            task_path = self.repo / task_path
-        no_links(task_path, self.home)
-        if task_path.suffix != '.md' or task_path.stat().st_size > 65536:
-            raise BridgeError('Task must be a Markdown file <= 64 KiB under controller .ai-loop')
-        text = task_path.read_text(encoding='utf-8')
-        header = re.match(r'\s*```json\s*\n(.*?)\n```', text, re.DOTALL)
-        if not header:
-            raise BridgeError('Task must start with a fenced JSON manifest')
-        try:
-            task = json.loads(header.group(1))
-        except json.JSONDecodeError as exc:
-            raise BridgeError('Invalid task JSON') from exc
-        expected = {'task_id', 'mode', 'allow_paths', 'deny_paths', 'test_ids', 'skills'}
-        if set(task) != expected:
-            raise BridgeError('Task fields must be exactly: ' + ', '.join(sorted(expected)))
-        if not isinstance(task['task_id'], str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', task['task_id']):
-            raise BridgeError('Invalid task_id')
-        if task['mode'] not in ('code', 'smoke'):
-            raise BridgeError('mode must be code or smoke')
-        for key in ('allow_paths', 'deny_paths', 'test_ids', 'skills'):
-            if not isinstance(task[key], list) or not all(isinstance(v, str) for v in task[key]):
-                raise BridgeError(f'{key} must be a string list')
-        if task['mode'] == 'code' and not task['allow_paths']:
-            raise BridgeError('Code tasks require an explicit allowlist')
-        task['allow_paths'] = [normalized_rule(p) for p in task['allow_paths']]
-        task['deny_paths'] = [normalized_rule(p) for p in task['deny_paths']]
         policy = self.policy()
-        if not task['test_ids'] or any(t not in policy['tests'] for t in task['test_ids']):
-            raise BridgeError('test_ids must contain only trusted policy test IDs')
-        for skill in task['skills']:
-            if not re.fullmatch(r'\$[\w:-]+', skill):
-                raise BridgeError('Skills must be explicit $skill-name references')
-        request_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
-        key = f"{task['task_id']}:{round}"
         with self.lock():
             board = self.board()
+            binding = board['binding']
+            resolved_task = self.resolve_task_path(task_path, binding)
+            if resolved_task.suffix != '.md' or resolved_task.stat().st_size > 65536:
+                raise BridgeError('Task must be a Markdown file <= 64 KiB under controller .ai-loop or bound worktree .ai-loop/requests')
+            text = resolved_task.read_text(encoding='utf-8')
+            header = re.match(r'\s*```json\s*\n(.*?)\n```', text, re.DOTALL)
+            if not header:
+                raise BridgeError('Task must start with a fenced JSON manifest')
+            try:
+                task = json.loads(header.group(1))
+            except json.JSONDecodeError as exc:
+                raise BridgeError('Invalid task JSON') from exc
+            expected = {'task_id', 'mode', 'allow_paths', 'deny_paths', 'test_ids', 'skills'}
+            if not isinstance(task, dict) or set(task) != expected:
+                raise BridgeError('Task fields must be exactly: ' + ', '.join(sorted(expected)))
+            if not isinstance(task['task_id'], str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', task['task_id']):
+                raise BridgeError('Invalid task_id')
+            if task['mode'] not in ('code', 'smoke'):
+                raise BridgeError('mode must be code or smoke')
+            for key in ('allow_paths', 'deny_paths', 'test_ids', 'skills'):
+                if not isinstance(task[key], list) or not all(isinstance(v, str) for v in task[key]):
+                    raise BridgeError(f'{key} must be a string list')
+            if task['mode'] == 'code' and not task['allow_paths']:
+                raise BridgeError('Code tasks require an explicit allowlist')
+            task['allow_paths'] = [normalized_rule(p) for p in task['allow_paths']]
+            task['deny_paths'] = [normalized_rule(p) for p in task['deny_paths']]
+            if not task['test_ids'] or any(t not in policy['tests'] for t in task['test_ids']):
+                raise BridgeError('test_ids must contain only trusted policy test IDs')
+            for skill in task['skills']:
+                if not re.fullmatch(r'\$[\w:-]+', skill):
+                    raise BridgeError('Skills must be explicit $skill-name references')
+            request_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
+            key = f"{task['task_id']}:{round}"
             if key in board['rounds']:
                 old = self.get_run(board['rounds'][key])
                 if old['request_sha256'] != request_hash or old['session_id'] != session_id:
@@ -440,7 +533,6 @@ class Bridge:
                 return self.public(old)
             if board['paused'] or board['halted'] or board['active']:
                 raise BridgeError('Controller is paused, halted, or has a round awaiting review')
-            binding = board['binding']
             if not binding or session_id != binding['session_id']:
                 raise BridgeError('Session does not match the human binding')
             if binding.get('verify_session'):
@@ -452,6 +544,12 @@ class Bridge:
             elif any(k.startswith(task['task_id'] + ':') for k in board['rounds']):
                 raise BridgeError('Task already has history')
             worktree = Path(binding['worktree'])
+            state_file = worktree / '.ai-loop' / 'STATE.md'
+            if not state_file.is_file():
+                raise BridgeError('Execution worktree needs .ai-loop/STATE.md before dispatch')
+            no_links(state_file, worktree)
+            if len(state_file.read_text(encoding='utf-8').splitlines()) > 200:
+                raise BridgeError('STATE.md exceeds the 200-line handoff limit')
             if git(worktree, 'status', '--porcelain', '--untracked-files=all').strip() and round == 1:
                 raise BridgeError('First round requires a clean worktree')
             run_id = str(uuid.uuid4())
@@ -570,31 +668,33 @@ class Bridge:
         with self.lock():
             state = self.get_run(run_id)
             if state['phase'] == 'WAITING':
-                try:
-                    if self.validate_done(state):
-                        state['phase'] = 'READY'
-                        state['received_at'] = time.time()
-                        self.save_run(state)
-                except (BridgeError, ValueError, OSError) as exc:
-                    state.update(phase='FINALIZING', reason='Invalid completion signal: ' + str(exc))
+                done_path = Path(state['output_dir']) / f"round-{state['round']}.done"
+                if not done_path.exists() and time.time() > state['deadline']:
+                    state.update(phase='FINALIZING', reason='Desktop timeout: inspect approval prompts and use Stop before recovery')
                     self.save_run(state)
                     board = self.board()
                     board['halted'] = True
                     atomic_json(self.board_path, board)
                     abort = True
+                else:
+                    try:
+                        if self.validate_done(state):
+                            state['phase'] = 'READY'
+                            state['received_at'] = time.time()
+                            self.save_run(state)
+                    except (BridgeError, ValueError, OSError) as exc:
+                        state.update(phase='FINALIZING', reason='Invalid completion signal: ' + str(exc))
+                        self.save_run(state)
+                        board = self.board()
+                        board['halted'] = True
+                        atomic_json(self.board_path, board)
+                        abort = True
             if not abort and state['phase'] in ('DISPATCHING', 'VERIFYING', 'FINALIZING'):
                 age = time.time() - state.get('worker_started_at', time.time())
                 dead = age > 2 and not process_alive(state.get('worker_pid'))
                 expired = time.time() > state.get('worker_deadline', float('inf'))
                 if dead or expired:
                     state.update(phase='FINALIZING', reason='Background worker expired or exited unexpectedly')
-                    self.save_run(state)
-                    board = self.board()
-                    board['halted'] = True
-                    atomic_json(self.board_path, board)
-                    abort = True
-                if state['phase'] == 'WAITING' and time.time() > state['deadline']:
-                    state.update(phase='FINALIZING', reason='Desktop timeout: inspect approval prompts and use Stop before recovery')
                     self.save_run(state)
                     board = self.board()
                     board['halted'] = True
@@ -668,11 +768,16 @@ class Bridge:
 
     def ignored_files(self, state):
         root = Path(state['worktree'])
+        ailoop_root = root / '.ai-loop'
+        if not ailoop_root.exists():
+            return {}
         output = Path(state['output_dir'])
         n = state['round']
         result = {}
-        for name in git_paths(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'):
+        for name in git_paths(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', '.ai-loop'):
             path = root / name
+            if not below(path, ailoop_root):
+                continue
             if path.parent == output and (path.name in (f'round-{n}-result.md', f'round-{n}.done',
                     f'round-{n}-test.log', f'round-{n}-diff.patch', f'round-{n}-report.md') or
                     re.fullmatch(rf'round-{n}(?:-result\.md|\.done)(?:\.[0-9a-f-]+)?\.tmp', path.name)):
@@ -748,13 +853,21 @@ class Bridge:
                 repeated = bool(old_error and difflib.SequenceMatcher(None, old_error, state['failure_text']).ratio() >= .90)
                 if n >= 3 or repeated:
                     state.update(phase='HALTED', reason='repeated failure' if repeated else 'three rounds exhausted')
+        canonical = self.run_path(state['run_id']).parent
+        summary_limit = 16000
+        inline_summary = summary.strip()
+        if not inline_summary:
+            inline_summary = '- empty'
+        elif len(inline_summary) > summary_limit:
+            inline_summary = (inline_summary[:summary_limit] +
+                              f"\n\n[Truncated in report; see full summary: {canonical / f'round-{n}-result.md'}]")
         report = f"# Round {n} report\n\nRun: `{state['run_id']}`\n\nStatus: **{state['phase']}**\n\n{state['reason']}\n\n"
         report += f"Checkpoint: `{state.get('checkpoint', 'unavailable')}` (private ref; branch HEAD unchanged)\n\n"
         report += 'Changed files:\n' + ('\n'.join('- `' + p + '`' for p in changes) or '- none') + '\n\n'
         report += 'Violations:\n' + ('\n'.join('- ' + v for v in violations) or '- none') + '\n\n'
         report += 'Host tests:\n' + ('\n'.join(f"- {t['id']}: exit={t['exit_code']}, timeout={t['timed_out']}" for t in state['tests']) or '- not run') + '\n\n'
-        report += 'Usage: Codex and Antigravity tracked separately; token/cost values unavailable unless supplied by a verified source.\n'
-        canonical = self.run_path(state['run_id']).parent
+        report += 'Usage: Codex and Antigravity tracked separately; token/cost values unavailable unless supplied by a verified source.\n\n'
+        report += '## Executor summary\n\n' + inline_summary + '\n'
         originals = [('result.md', summary), ('test.log', test_log), ('diff.patch', patch), ('report.md', report)]
         for suffix, content in originals:
             atomic_text(canonical / f'round-{n}-{suffix}', content)

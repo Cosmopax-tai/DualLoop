@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sqlite3
 import sys
@@ -30,19 +32,31 @@ def raw_git(repo, *args):
     return result.stdout.strip()
 
 
+def cleanup_dir(path):
+    """Remove temporary repositories cleanly on Windows even when Git objects are read-only."""
+    def _clear_readonly(func, target, _exc):
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+    if Path(path).exists():
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_clear_readonly)
+        else:
+            shutil.rmtree(path, onerror=_clear_readonly)
+
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(Bridge, 'Bridge implementation is not present yet')
         temp_root = SOURCE.parents[1] / '.ai-loop' / 'selftests'
         temp_root.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(prefix='中文 空格-', dir=temp_root)
-        self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name) / '主仓库'
+        self.temp_dir = Path(tempfile.mkdtemp(prefix='中文 空格-', dir=temp_root))
+        self.addCleanup(cleanup_dir, self.temp_dir)
+        self.repo = self.temp_dir / '主仓库'
         self.repo.mkdir()
         raw_git(self.repo, 'init', '-b', 'main')
         raw_git(self.repo, 'config', 'user.name', 'Bridge Test')
         raw_git(self.repo, 'config', 'user.email', 'bridge-test@example.invalid')
-        (self.repo / '.gitignore').write_text('.ai-loop/\n__pycache__/\n', encoding='utf-8')
+        (self.repo / '.gitignore').write_text('.ai-loop/\n__pycache__/\nnode_modules/\n', encoding='utf-8')
         (self.repo / 'src').mkdir()
         (self.repo / 'src' / '中文 文件.py').write_text('VALUE = 1\n', encoding='utf-8')
         (self.repo / 'tests').mkdir()
@@ -65,6 +79,9 @@ class BridgeTests(unittest.TestCase):
         raw_git(self.repo, 'commit', '-m', 'fixture baseline')
         self.bridge = Bridge(self.repo)
         self.worktree = Path(self.bridge.create_worktree('test')['worktree'])
+        state_path = self.worktree / '.ai-loop' / 'STATE.md'
+        state_path.parent.mkdir(exist_ok=True)
+        state_path.write_text('# Test project handoff\n', encoding='utf-8')
         self.session = str(uuid.uuid4())
         # Transport fixture is deliberately only a program accepting queue arguments.
         queue = self.repo / '.ai-loop' / 'fake_queue.py'
@@ -134,6 +151,11 @@ class BridgeTests(unittest.TestCase):
     def test_unknown_test_is_rejected(self):
         with self.assertRaises(BridgeError):
             self.bridge.dispatch(self.task(test_ids=['arbitrary-shell']), 1, self.session)
+
+    def test_oversized_handoff_state_is_rejected(self):
+        (self.worktree / '.ai-loop' / 'STATE.md').write_text('line\n' * 201, encoding='utf-8')
+        with self.assertRaises(BridgeError):
+            self.bridge.dispatch(self.task(), 1, self.session)
 
     def test_stale_run_id_and_forged_digest_are_rejected(self):
         run = self.dispatch()
@@ -415,6 +437,64 @@ class BridgeTests(unittest.TestCase):
             self.fail('Path traversal hung the boundary validator')
         self.assertNotEqual(result.returncode, 0)
 
+    def test_non_ailoop_ignored_caches_do_not_trigger_violation_while_state_tampering_does(self):
+        run = self.dispatch(task_path=self.task(mode='smoke'))
+        (self.worktree / 'node_modules' / 'pkg').mkdir(parents=True)
+        (self.worktree / 'node_modules' / 'pkg' / 'index.js').write_text('export {}\n', encoding='utf-8')
+        (self.worktree / '__pycache__').mkdir(exist_ok=True)
+        (self.worktree / '__pycache__' / 'mod.pyc').write_bytes(b'0123')
+        _, violations = self.bridge.inspect_changes(self.bridge.get_run(run))
+        self.assertEqual(violations, [])
+        (self.worktree / '.ai-loop' / 'STATE.md').write_text('tampered\n', encoding='utf-8')
+        _, violations = self.bridge.inspect_changes(self.bridge.get_run(run))
+        self.assertTrue(any('.ai-loop/STATE.md' in v for v in violations))
+
+    def test_poll_waiting_deadline_without_done_halts_with_desktop_timeout(self):
+        run = self.dispatch(task_path=self.task(mode='smoke'))
+        state = self.bridge.get_run(run)
+        state['deadline'] = time.time() - 1
+        self.bridge.save_run(state)
+        halted = self.wait_phase(run, {'HALTED'})
+        self.assertIn('Desktop timeout', halted['reason'])
+
+    def test_dispatch_accepts_bound_worktree_requests_and_rejects_traversal(self):
+        wt_req = self.worktree / '.ai-loop' / 'requests' / 'wt-smoke.md'
+        wt_req.parent.mkdir(parents=True, exist_ok=True)
+        meta = {'task_id': 'wt-smoke', 'mode': 'smoke', 'allow_paths': [], 'deny_paths': [],
+                'test_ids': ['pass'], 'skills': []}
+        wt_req.write_text('```json\n' + json.dumps(meta) + '\n```\n\nWorktree request.\n', encoding='utf-8')
+        res = self.bridge.dispatch('.ai-loop/requests/wt-smoke.md', 1, self.session)
+        self.wait_phase(res['run_id'], {'WAITING'})
+        self.signal(res['run_id'])
+        self.bridge.verify_and_report(res['run_id'])
+        done = self.wait_phase(res['run_id'], {'PASSED', 'HALTED'})
+        self.assertEqual(done['phase'], 'PASSED', done)
+        outside = self.worktree / '.ai-loop' / 'outside-requests.md'
+        outside.write_text(wt_req.read_text(encoding='utf-8'), encoding='utf-8')
+        with self.assertRaises(BridgeError):
+            self.bridge.dispatch(str(outside), 1, self.session)
+        with self.assertRaises(BridgeError):
+            self.bridge.dispatch('../outside.md', 1, self.session)
+
+    def test_report_inlines_executor_summary_and_truncates_when_oversized(self):
+        run = self.dispatch(task_path=self.task(mode='smoke'))
+        state = self.bridge.get_run(run)
+        out = Path(state['output_dir'])
+        result = out / 'round-1-result.md'
+        long_summary = 'SUMMARY_HEAD\n' + ('A' * 17000) + '\nSUMMARY_TAIL'
+        result.write_text(long_summary, encoding='utf-8')
+        data = {k: state[k] for k in ('run_id', 'round', 'session_id', 'task_sha256')}
+        data.update(worktree=str(self.worktree), result_sha256=hashlib.sha256(result.read_bytes()).hexdigest())
+        atomic_json(out / 'round-1.done', data)
+        self.bridge.verify_and_report(run)
+        done = self.wait_phase(run, {'PASSED', 'HALTED'})
+        self.assertEqual(done['phase'], 'PASSED', done)
+        report = (self.bridge.run_path(run).parent / 'round-1-report.md').read_text(encoding='utf-8')
+        self.assertIn('## Executor summary', report)
+        self.assertIn('SUMMARY_HEAD', report)
+        self.assertIn('Truncated in report', report)
+        self.assertNotIn('SUMMARY_TAIL', report)
+
 
 class MCPTests(unittest.TestCase):
     def test_stdio_protocol_has_only_fixed_tools_and_rejects_extra_arguments(self):
@@ -440,6 +520,28 @@ class MCPTests(unittest.TestCase):
             self.assertFalse(replies[2]['result'].get('isError', False))
             self.assertTrue(replies[3]['result']['isError'])
             self.assertTrue(replies[4]['result']['isError'])
+
+    def test_stdio_protocol_handles_null_params_null_arguments_and_bad_utf8(self):
+        script = SOURCE / 'bridge.py'
+        with tempfile.TemporaryDirectory(dir=SOURCE.parents[1] / '.ai-loop') as temp:
+            payload = (
+                json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'ping', 'params': None}).encode('utf-8') + b'\n' +
+                json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': None}).encode('utf-8') + b'\n' +
+                json.dumps({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'status', 'arguments': None}}).encode('utf-8') + b'\n' +
+                json.dumps({'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call', 'params': []}).encode('utf-8') + b'\n' +
+                b'\xff\xfe\n' +
+                json.dumps({'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call', 'params': {'name': 'status', 'arguments': {}}}).encode('utf-8') + b'\n'
+            )
+            result = subprocess.run([sys.executable, '-X', 'utf8', '-B', str(script), '--repo', temp, '--stdio'],
+                                    input=payload, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+            replies = [json.loads(line) for line in result.stdout.decode('utf-8').splitlines()]
+            self.assertEqual([r.get('id') for r in replies], [1, 2, 3, 4, None, 5])
+            self.assertEqual(replies[0]['result'], {})
+            self.assertFalse(replies[2]['result'].get('isError', False))
+            self.assertEqual(replies[3]['error']['code'], -32600)
+            self.assertEqual(replies[4]['error']['code'], -32600)
+            self.assertFalse(replies[5]['result'].get('isError', False))
 
 
 class SessionSafetyTests(unittest.TestCase):
@@ -475,6 +577,69 @@ class SessionSafetyTests(unittest.TestCase):
         self.record(self.worktree, {'type': 'workspace-write', 'writable_roots': [str(self.worktree)]})
         result = self.verify(self.home, self.sid, self.worktree)
         self.assertEqual(result['sandbox_type'], 'workspace-write')
+
+    def test_new_managed_profile_with_scoped_write_is_accepted(self):
+        self.record(self.worktree, {'type': 'managed', 'file_system': {'type': 'restricted', 'entries': [
+            {'path': {'type': 'special', 'value': {'kind': 'root'}}, 'access': 'read'},
+            {'path': {'type': 'path', 'path': str(self.worktree)}, 'access': 'write'},
+            {'path': {'type': 'special', 'value': {'kind': 'tmpdir'}}, 'access': 'write'},
+        ]}})
+        self.assertEqual(self.verify(self.home, self.sid, self.worktree)['sandbox_type'], 'workspace-write')
+
+    def test_managed_profile_writing_outside_worktree_is_refused(self):
+        self.record(self.worktree, {'type': 'managed', 'file_system': {'type': 'restricted', 'entries': [
+            {'path': {'type': 'path', 'path': str(self.home)}, 'access': 'write'},
+        ]}})
+        with self.assertRaises(BridgeError):
+            self.verify(self.home, self.sid, self.worktree)
+
+    def test_managed_profile_with_own_visualization_dir_is_accepted(self):
+        vis = self.home / 'visualizations' / '2026' / '12' / '02' / self.sid
+        self.record(self.worktree, {'type': 'managed', 'file_system': {'type': 'restricted', 'entries': [
+            {'path': {'type': 'path', 'path': str(self.worktree)}, 'access': 'write'},
+            {'path': {'type': 'path', 'path': str(vis)}, 'access': 'write'},
+        ]}})
+        self.assertEqual(self.verify(self.home, self.sid, self.worktree)['sandbox_type'], 'workspace-write')
+
+    def test_managed_profile_with_other_session_visualization_dir_is_refused(self):
+        vis = self.home / 'visualizations' / '2026' / '12' / '02' / str(uuid.uuid4())
+        self.record(self.worktree, {'type': 'managed', 'file_system': {'type': 'restricted', 'entries': [
+            {'path': {'type': 'path', 'path': str(self.worktree)}, 'access': 'write'},
+            {'path': {'type': 'path', 'path': str(vis)}, 'access': 'write'},
+        ]}})
+        with self.assertRaises(BridgeError):
+            self.verify(self.home, self.sid, self.worktree)
+
+
+class CodexLookupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=SOURCE.parents[1] / '.ai-loop')
+        self.addCleanup(self.temp.cleanup)
+        self.npm_dir = Path(self.temp.name) / 'npm'
+        self.npm_dir.mkdir()
+        self.cmd = self.npm_dir / 'codex.cmd'
+        self.cmd.write_text('@echo off\n', encoding='utf-8')
+
+    def test_npm_vendor_native_codex_is_resolved_when_only_cmd_wrapper_is_on_path(self):
+        import core
+        native = (self.npm_dir / 'node_modules' / '@openai' / 'codex' / 'node_modules' / '@openai' /
+                  'codex-win32-x64' / 'vendor' / 'x86_64-pc-windows-msvc' / 'bin' / 'codex.exe')
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b'')
+        which = lambda name: str(self.cmd) if name in ('codex.cmd', 'codex') else None
+        with mock.patch('core.os.name', 'nt'), \
+             mock.patch('core.platform.machine', return_value='AMD64'), \
+             mock.patch('core.shutil.which', side_effect=which):
+            self.assertEqual(core.find_native_codex(), str(native.resolve()))
+
+    def test_cmd_wrapper_without_native_codex_is_rejected(self):
+        import core
+        which = lambda name: str(self.cmd) if name in ('codex.cmd', 'codex') else None
+        with mock.patch('core.os.name', 'nt'), \
+             mock.patch.dict(os.environ, {'APPDATA': str(self.temp.name)}, clear=False), \
+             mock.patch('core.shutil.which', side_effect=which):
+            with self.assertRaises(BridgeError):
+                core.find_native_codex()
 
 
 if __name__ == '__main__':
