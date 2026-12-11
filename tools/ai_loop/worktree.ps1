@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('start', 'stop', 'resume', 'status', 'finish', 'layout')]
+    [ValidateSet('start', 'reset', 'clean', 'bind', 'rebind', 'handoff', 'stop', 'resume', 'status', 'finish', 'layout')]
     [string]$Action = 'status',
     [ValidatePattern('^[a-z0-9][a-z0-9-]{0,47}$')]
     [string]$Name = 'desktop-smoke',
+    [string]$SessionId = '',
+    [string]$Reason = '',
     [int]$LeftProcessId,
     [int]$RightProcessId,
     [switch]$Open
@@ -34,6 +36,42 @@ if ($Action -eq 'start') {
         }
         & codex app $worktreePath
     }
+} elseif ($Action -eq 'reset' -or $Action -eq 'clean') {
+    $requestDir = Join-Path $repoRoot '.ai-loop/requests'
+    New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
+    $requestPath = Join-Path $requestDir "$Action-worktree.json"
+    [System.IO.File]::WriteAllText($requestPath, (@{ name = $Name } | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+    $callAction = "worktree-$Action"
+    & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call $callAction --request $requestPath
+    if ($LASTEXITCODE -ne 0) { throw "Worktree $Action failed" }
+    if ($Action -eq 'reset') {
+        $worktreePath = Join-Path $repoRoot ".ai-loop/worktrees/$Name"
+        Write-Output "Worktree slot reset to controller HEAD: $worktreePath"
+        Write-Output 'Open a new blank chat in Codex desktop (workspace-write) on this directory and run bind.'
+    } else {
+        Write-Output "Worktree and branch ai-loop/$Name cleaned."
+    }
+} elseif ($Action -eq 'bind' -or $Action -eq 'rebind') {
+    if ($SessionId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+        throw 'Provide a valid Codex thread UUID via -SessionId.'
+    }
+    $worktreePath = Join-Path $repoRoot ".ai-loop/worktrees/$Name"
+    $requestDir = Join-Path $repoRoot '.ai-loop/requests'
+    New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
+    $requestPath = Join-Path $requestDir 'bind-worktree.json'
+    $payload = @{ worktree = $worktreePath; session_id = $SessionId }
+    if ($Action -eq 'rebind') { $payload['handoff'] = $true }
+    [System.IO.File]::WriteAllText($requestPath, ($payload | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+    & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call bind --request $requestPath
+    if ($LASTEXITCODE -ne 0) { throw "Worktree $Action failed" }
+} elseif ($Action -eq 'handoff') {
+    $requestDir = Join-Path $repoRoot '.ai-loop/requests'
+    New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
+    $requestPath = Join-Path $requestDir 'handoff.json'
+    $payload = if ($Reason) { @{ reason = $Reason } } else { @{} }
+    [System.IO.File]::WriteAllText($requestPath, ($payload | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+    & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call handoff --request $requestPath
+    if ($LASTEXITCODE -ne 0) { throw 'Handoff failed' }
 } elseif ($Action -eq 'layout') {
     if ($LeftProcessId -le 0 -or $RightProcessId -le 0 -or $LeftProcessId -eq $RightProcessId) {
         throw 'Provide two distinct verified desktop PIDs with visible windows.'

@@ -122,10 +122,22 @@ def human_call(bridge, action, params):
         if set(params) != {'name'}:
             raise BridgeError('worktree-create requires only name')
         return bridge.create_worktree(params['name'])
+    if action == 'worktree-reset':
+        if set(params) != {'name'}:
+            raise BridgeError('worktree-reset requires only name')
+        return bridge.reset_worktree(params['name'])
+    if action == 'worktree-clean':
+        if set(params) != {'name'}:
+            raise BridgeError('worktree-clean requires only name')
+        return bridge.clean_worktree(params['name'])
     if action == 'bind':
-        if set(params) != {'worktree', 'session_id'}:
-            raise BridgeError('bind requires worktree and session_id')
-        return bridge.bind(**params)
+        if not ({'worktree', 'session_id'} <= set(params) <= {'worktree', 'session_id', 'handoff'}):
+            raise BridgeError('bind requires worktree and session_id (and optional boolean handoff)')
+        return bridge.bind(params['worktree'], params['session_id'], handoff=params.get('handoff', False))
+    if action == 'handoff':
+        if set(params) - {'reason'}:
+            raise BridgeError('handoff takes only optional reason')
+        return bridge.handoff(params.get('reason', 'Human context handoff requested'))
     if action == 'make-smoke':
         if params:
             raise BridgeError('make-smoke takes no arguments')
@@ -167,7 +179,8 @@ def main():
     parser.add_argument('--repo', required=True, help='Trusted controller repository; never the execution worktree')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--stdio', action='store_true')
-    mode.add_argument('--call', choices=[*TOOLS, 'worktree-create', 'bind', 'make-smoke', 'recover', 'doctor'])
+    mode.add_argument('--call', choices=[*TOOLS, 'worktree-create', 'worktree-reset', 'worktree-clean',
+                                         'bind', 'handoff', 'make-smoke', 'recover', 'doctor'])
     parser.add_argument('--request', help='UTF-8 JSON argument file, avoiding shell quoting')
     args = parser.parse_args()
     bridge = Bridge(args.repo)

@@ -19,7 +19,7 @@ import time
 import uuid
 
 SOURCE = Path(__file__).resolve().parent
-TERMINAL = {'PASSED', 'FAILED', 'HALTED', 'APPROVED', 'RETRY'}
+TERMINAL = {'PASSED', 'FAILED', 'HALTED', 'APPROVED', 'RETRY', 'HANDOFF'}
 PROTECTED = ('.git/', '.agents/', 'tools/ai_loop/', 'AGENTS.md', '.gitignore',
              '.gitmodules', '.codex/', '.github/', '.env', 'package.json',
              'package-lock.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'go.sum')
@@ -372,31 +372,14 @@ class Bridge:
             raise BridgeError('Policy needs a tests map')
         return data
 
-    def create_worktree(self, name):
-        if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', name):
+    def _validate_worktree_name(self, name):
+        if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', name):
             raise BridgeError('Worktree name must be lowercase letters, digits and hyphens')
-        git(self.repo, 'rev-parse', '--verify', 'HEAD')
-        path = self.home / 'worktrees' / name
-        if path.exists():
-            raise BridgeError('Worktree path already exists; reuse it explicitly')
-        ignored = git(self.repo, 'check-ignore', '--', str(self.home)).strip()
-        if not ignored:
-            raise BridgeError('.ai-loop must be ignored before creating a worktree')
-        path.parent.mkdir(parents=True, exist_ok=True)
-        no_links(path.parent, self.repo)
-        git(self.repo, 'worktree', 'add', '-b', 'ai-loop/' + name, str(path))
-        template = self.repo / 'tools' / 'ai_loop' / 'templates' / 'STATE.md'
-        if template.exists():
-            atomic_text(path / '.ai-loop' / 'STATE.md', template.read_text(encoding='utf-8'))
-        return {'worktree': str(path), 'branch': 'ai-loop/' + name,
-                'instruction': 'Open this same path in both desktop apps, then bind a dedicated session.'}
 
-    def bind(self, worktree, session_id, *, check_session=True, queue_argv=None):
-        """Human-only setup. check_session/queue_argv are never exposed through MCP."""
-        try:
-            session_id = str(uuid.UUID(session_id))
-        except (ValueError, TypeError) as exc:
-            raise BridgeError('Session must be an exact UUID') from exc
+    def _branch_exists(self, branch):
+        return bool(git(self.repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/' + branch, check=False).strip())
+
+    def _assert_linked_worktree(self, worktree):
         worktree = Path(worktree).resolve()
         if not below(worktree, self.home / 'worktrees'):
             raise BridgeError('Use a worktree created beneath this controller .ai-loop/worktrees')
@@ -405,7 +388,125 @@ class Bridge:
         other = git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
         if Path(common).resolve() != Path(other).resolve() or not (worktree / '.git').is_file():
             raise BridgeError('Target is not an isolated linked worktree of this repository')
-        if git(worktree, 'status', '--porcelain', '--untracked-files=all').strip():
+        return worktree
+
+    def _assert_worktree_integrated_and_clean(self, path, branch):
+        if path.exists():
+            if git(path, 'status', '--porcelain', '--untracked-files=all').strip():
+                raise BridgeError('Worktree has uncommitted changes; inspect, commit, or discard manually before resetting/cleaning')
+        if self._branch_exists(branch):
+            unmerged = int(git(self.repo, 'rev-list', '--count', f'HEAD..{branch}').strip() or '0')
+            if unmerged > 0:
+                raise BridgeError(
+                    f'Branch {branch} has {unmerged} unmerged commit(s) not in controller HEAD; integrate or delete branch manually'
+                )
+
+    def create_worktree(self, name):
+        self._validate_worktree_name(name)
+        git(self.repo, 'rev-parse', '--verify', 'HEAD')
+        path = self.home / 'worktrees' / name
+        if path.exists():
+            raise BridgeError('Worktree path already exists; reuse via worktree-reset or remove via worktree-clean')
+        branch = 'ai-loop/' + name
+        if self._branch_exists(branch):
+            raise BridgeError(
+                f'Worktree branch {branch} already exists; run worktree-clean (or worktree.ps1 -Action clean -Name {name}) after verifying integration, or choose a new name'
+            )
+        ignored = git(self.repo, 'check-ignore', '--', str(self.home)).strip()
+        if not ignored:
+            raise BridgeError('.ai-loop must be ignored before creating a worktree')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        no_links(path.parent, self.repo)
+        git(self.repo, 'worktree', 'add', '-b', branch, str(path))
+        template = self.repo / 'tools' / 'ai_loop' / 'templates' / 'STATE.md'
+        if template.exists():
+            atomic_text(path / '.ai-loop' / 'STATE.md', template.read_text(encoding='utf-8'))
+        return {'worktree': str(path), 'branch': branch,
+                'instruction': 'Open this same path in both desktop apps, then bind a dedicated session.'}
+
+    def reset_worktree(self, name):
+        """Safely fast-forward/reset a clean, integrated worktree slot to controller HEAD for reuse."""
+        self._validate_worktree_name(name)
+        path = self.home / 'worktrees' / name
+        branch = 'ai-loop/' + name
+        with self.lock():
+            board = self.board()
+            if board['active']:
+                raise BridgeError('Cannot reset worktree while a round is active')
+            if not path.exists():
+                raise BridgeError('Worktree does not exist; use worktree-create')
+            worktree = self._assert_linked_worktree(path)
+            self._assert_worktree_integrated_and_clean(worktree, branch)
+            head = git(self.repo, 'rev-parse', 'HEAD').strip()
+            git(worktree, 'checkout', '-B', branch, head)
+            for sub in ('runs', 'requests'):
+                sub_dir = worktree / '.ai-loop' / sub
+                if sub_dir.exists():
+                    no_links(sub_dir, worktree)
+                    shutil.rmtree(sub_dir)
+            state_file = worktree / '.ai-loop' / 'STATE.md'
+            template = self.repo / 'tools' / 'ai_loop' / 'templates' / 'STATE.md'
+            if not state_file.exists() and template.exists():
+                atomic_text(state_file, template.read_text(encoding='utf-8'))
+            binding = board.get('binding')
+            binding_cleared = bool(binding and canonical_path(binding['worktree']) == canonical_path(worktree))
+            if binding_cleared:
+                board['binding'] = None
+            if board.get('handoff_worktree') and canonical_path(board['handoff_worktree']) == canonical_path(worktree):
+                board['handoff_worktree'] = None
+            if binding_cleared or board.get('handoff_worktree') is None:
+                atomic_json(self.board_path, board)
+        return {'reset': True, 'worktree': str(worktree), 'branch': branch, 'head': head,
+                'binding_cleared': binding_cleared,
+                'instruction': 'Open a new blank chat in Codex desktop (workspace-write) for this existing worktree folder, then run bind.'}
+
+    def clean_worktree(self, name):
+        """Safely remove an integrated, clean worktree and its ai-loop/<name> branch."""
+        self._validate_worktree_name(name)
+        path = self.home / 'worktrees' / name
+        branch = 'ai-loop/' + name
+        with self.lock():
+            board = self.board()
+            if board['active']:
+                raise BridgeError('Cannot clean worktree while a round is active')
+            git(self.repo, 'worktree', 'prune')
+            removed_worktree = False
+            deleted_branch = False
+            resolved_path = path.resolve() if path.exists() else path
+            if path.exists():
+                resolved_path = self._assert_linked_worktree(path)
+                self._assert_worktree_integrated_and_clean(resolved_path, branch)
+                git(self.repo, 'worktree', 'remove', str(resolved_path))
+                removed_worktree = True
+            if self._branch_exists(branch):
+                self._assert_worktree_integrated_and_clean(resolved_path, branch)
+                git(self.repo, 'branch', '-d', branch)
+                deleted_branch = True
+            if not removed_worktree and not deleted_branch:
+                raise BridgeError(f'Neither worktree {name} nor branch {branch} exists')
+            binding = board.get('binding')
+            binding_cleared = bool(binding and canonical_path(binding['worktree']) == canonical_path(resolved_path))
+            if binding_cleared:
+                board['binding'] = None
+            if board.get('handoff_worktree') and canonical_path(board['handoff_worktree']) == canonical_path(resolved_path):
+                board['handoff_worktree'] = None
+            if binding_cleared or board.get('handoff_worktree') is None:
+                atomic_json(self.board_path, board)
+        return {'cleaned': True, 'worktree': str(resolved_path), 'branch': branch,
+                'removed_worktree': removed_worktree, 'deleted_branch': deleted_branch,
+                'binding_cleared': binding_cleared}
+
+    def bind(self, worktree, session_id, *, handoff=False, check_session=True, queue_argv=None):
+        """Human-only setup. check_session/queue_argv are never exposed through MCP."""
+        if type(handoff) is not bool:
+            raise BridgeError('handoff must be a boolean')
+        try:
+            session_id = str(uuid.UUID(session_id))
+        except (ValueError, TypeError) as exc:
+            raise BridgeError('Session must be an exact UUID') from exc
+        worktree = self._assert_linked_worktree(worktree)
+        dirty = bool(git(worktree, 'status', '--porcelain', '--untracked-files=all').strip())
+        if dirty and not handoff:
             raise BridgeError('Worktree must be clean at binding')
         codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').resolve()
         if check_session:
@@ -427,12 +528,70 @@ class Bridge:
             board = self.board()
             if board['active']:
                 raise BridgeError('Cannot rebind an active round')
+            if board['halted']:
+                raise BridgeError('Safety halt active; inspect and run recover manually')
+            if handoff and dirty:
+                has_handoff = bool(board.get('handoff_worktree') and canonical_path(board['handoff_worktree']) == canonical_path(worktree))
+                has_retry = any(self.get_run(rid).get('phase') == 'RETRY' for rid in board.get('rounds', {}).values())
+                if not (has_handoff or has_retry or board['paused']):
+                    raise BridgeError('Dirty rebind requires pause, handoff, or an explicit retry state')
             board['binding'] = {'worktree': str(worktree), 'session_id': session_id,
                                 'codex_home': str(codex_home), 'queue_argv': queue_argv,
                                 'verify_session': check_session}
             atomic_json(self.board_path, board)
-        return {'bound': True, 'worktree': str(worktree), 'session_id': session_id,
+        return {'bound': True, 'handoff': handoff, 'worktree': str(worktree), 'session_id': session_id,
                 'codex_home': str(codex_home), 'desktop_cwd_requires_smoke_verification': True}
+
+    def handoff(self, reason='Human context handoff requested'):
+        """Safely pause and archive an interrupted round so a fresh Codex session can take over."""
+        if reason is None or reason == '':
+            reason = 'Human context handoff requested'
+        if not isinstance(reason, str) or len(reason) > 4000:
+            raise BridgeError('Invalid handoff reason')
+        state = None
+        active_phase = None
+        with self.lock():
+            board = self.board()
+            if board['halted']:
+                raise BridgeError('Safety halt active; inspect and run recover manually')
+            active_id = board['active']
+            target_worktree = board['binding']['worktree'] if board.get('binding') else None
+            if active_id:
+                state = self.get_run(active_id)
+                active_phase = state['phase']
+                if active_phase in ('VERIFYING', 'FINALIZING'):
+                    raise BridgeError('Verification or finalization in progress; wait for completion before handoff')
+                if active_phase == 'HALTED':
+                    raise BridgeError('Safety halt active; inspect and run recover manually')
+                target_worktree = state['worktree']
+                state['worker_token'] = str(uuid.uuid4())
+                self.save_run(state)
+            else:
+                if not target_worktree:
+                    raise BridgeError('No bound worktree to mark for handoff')
+                self._assert_linked_worktree(target_worktree)
+        if state is not None:
+            changes, violations = self.inspect_changes(state)
+            if violations:
+                self.finalize(state, 'HALTED', 'Boundary violation during handoff', changes, violations,
+                              'Handoff refused due to boundary violation.\n')
+                raise BridgeError('Boundary violation during handoff; controller halted')
+            if active_phase in ('DISPATCHING', 'WAITING', 'READY'):
+                self.finalize(state, 'HANDOFF', reason, changes, [], 'Tests not run (human handoff).\n')
+            else:
+                state['handoff_reason'] = reason
+                self.save_run(state)
+        with self.lock():
+            board = self.board()
+            if board['halted']:
+                raise BridgeError('Safety halt active; inspect and run recover manually')
+            board['active'] = None
+            board['paused'] = True
+            board['handoff_worktree'] = str(target_worktree)
+            atomic_json(self.board_path, board)
+        return {'handoff': True, 'paused': True, 'worktree': str(target_worktree),
+                'previous_run_id': active_id,
+                'instruction': 'Open a new blank chat in Codex desktop on this worktree, run rebind with the new session_id, update STATE.md, and resume.'}
 
     def run_path(self, run_id):
         try:
@@ -550,7 +709,10 @@ class Bridge:
             no_links(state_file, worktree)
             if len(state_file.read_text(encoding='utf-8').splitlines()) > 200:
                 raise BridgeError('STATE.md exceeds the 200-line handoff limit')
-            if git(worktree, 'status', '--porcelain', '--untracked-files=all').strip() and round == 1:
+            dirty = bool(git(worktree, 'status', '--porcelain', '--untracked-files=all').strip())
+            handoff_ready = bool(board.get('handoff_worktree') and
+                                 canonical_path(board['handoff_worktree']) == canonical_path(worktree))
+            if dirty and round == 1 and not handoff_ready:
                 raise BridgeError('First round requires a clean worktree')
             run_id = str(uuid.uuid4())
             output = worktree / '.ai-loop' / 'runs' / run_id
@@ -581,6 +743,7 @@ class Bridge:
             self.save_run(state)
             board['rounds'][key] = run_id
             board['active'] = run_id
+            board['handoff_worktree'] = None
             atomic_json(self.board_path, board)
         self.launch(run_id, 'dispatch')
         return self.public(self.get_run(run_id))
@@ -595,7 +758,7 @@ class Bridge:
 - 将工作摘要写到本任务旁 `round-{n}-result.md`（UTF-8）。遇到阻塞也写摘要，明确标为 BLOCKED。
 - 最后计算本任务文件和摘要的 SHA-256，写 `round-{n}.done` JSON；先写临时文件再原子替换。
 - JSON 字段：run_id="{state['run_id']}"，round={n}，session_id="{state['session_id']}"，
-  worktree="{state['worktree']}"，task_sha256=本任务 SHA-256，result_sha256=摘要 SHA-256。
+  worktree="{state['worktree']}"，task_sha256=本任务 64 位 SHA-256，result_sha256=摘要 64 位 SHA-256（大小写均可）。
 - .done 只表示交回控制权，不表示测试通过。写完后停止修改，等待审查端决定。
 '''
 
@@ -649,19 +812,36 @@ class Bridge:
         fields = {'run_id', 'round', 'session_id', 'task_sha256', 'result_sha256', 'worktree'}
         if not isinstance(data, dict) or set(data) != fields:
             raise BridgeError('Invalid .done fields')
-        for key in ('run_id', 'round', 'session_id', 'task_sha256'):
+        for key in ('run_id', 'round', 'session_id'):
             if type(data[key]) is not type(state[key]) or data[key] != state[key]:
                 raise BridgeError(f'Completion {key} mismatch')
+        for key in ('task_sha256', 'result_sha256'):
+            if type(data[key]) is not str or not re.fullmatch(r'[0-9a-fA-F]{64}', data[key]):
+                raise BridgeError(f'Completion {key} must be a 64-character hex SHA-256')
+        if data['task_sha256'].lower() != state['task_sha256']:
+            raise BridgeError('Completion task_sha256 mismatch')
         if Path(data['worktree']).resolve() != Path(state['worktree']).resolve():
             raise BridgeError('Completion worktree mismatch')
-        if digest(task) != state['task_sha256'] or digest(result) != data['result_sha256']:
+        if digest(task) != state['task_sha256'] or digest(result) != data['result_sha256'].lower():
             raise BridgeError('Completion artifact hash mismatch')
         return True
 
     def public(self, state):
         keys = ('run_id', 'round', 'task_id', 'phase', 'reason', 'worktree', 'output_dir',
-                'tests', 'checkpoint', 'worker_pid', 'usage', 'changes', 'violations')
-        return {k: state[k] for k in keys if k in state}
+                'delivery_note', 'tests', 'checkpoint', 'worker_pid', 'usage', 'changes', 'violations')
+        payload = {k: state[k] for k in keys if k in state}
+        now = time.time()
+        if 'created_at' in state:
+            payload['elapsed_seconds'] = round(max(0.0, now - state['created_at']), 1)
+        if 'deadline' in state and state.get('phase') in ('DISPATCHING', 'WAITING'):
+            payload['remaining_seconds'] = round(max(0.0, state['deadline'] - now), 1)
+        note = state.get('delivery_note') or ''
+        if state.get('phase') == 'WAITING' and 'could not resume thread' in note.casefold():
+            payload['waiting_hint'] = (
+                'Message queued, but CLI could not resume desktop thread; '
+                'check Codex desktop for approval prompts or activate the target thread.'
+            )
+        return payload
 
     def poll(self, run_id):
         abort = False
@@ -670,7 +850,15 @@ class Bridge:
             if state['phase'] == 'WAITING':
                 done_path = Path(state['output_dir']) / f"round-{state['round']}.done"
                 if not done_path.exists() and time.time() > state['deadline']:
-                    state.update(phase='FINALIZING', reason='Desktop timeout: inspect approval prompts and use Stop before recovery')
+                    note = state.get('delivery_note') or ''
+                    if 'could not resume thread' in note.casefold():
+                        timeout_reason = (
+                            'Desktop timeout (queue could not auto-resume thread; '
+                            'inspect approval prompts or activate thread in Codex desktop, and use Stop before recovery)'
+                        )
+                    else:
+                        timeout_reason = 'Desktop timeout: inspect approval prompts and use Stop before recovery'
+                    state.update(phase='FINALIZING', reason=timeout_reason)
                     self.save_run(state)
                     board = self.board()
                     board['halted'] = True

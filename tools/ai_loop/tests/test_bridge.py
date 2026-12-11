@@ -642,5 +642,319 @@ class CodexLookupTests(unittest.TestCase):
                 core.find_native_codex()
 
 
+class LifecycleAndObservabilityTests(unittest.TestCase):
+    def setUp(self):
+        temp_root = SOURCE.parents[1] / '.ai-loop' / 'selftests'
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self.temp_dir = Path(tempfile.mkdtemp(prefix='中文 生命周期-', dir=temp_root))
+        self.addCleanup(cleanup_dir, self.temp_dir)
+        self.repo = self.temp_dir / '主仓库'
+        self.repo.mkdir()
+        raw_git(self.repo, 'init', '-b', 'main')
+        raw_git(self.repo, 'config', 'user.name', 'Bridge Test')
+        raw_git(self.repo, 'config', 'user.email', 'bridge-test@example.invalid')
+        (self.repo / '.gitignore').write_text('.ai-loop/\n__pycache__/\n', encoding='utf-8')
+        (self.repo / 'src').mkdir()
+        (self.repo / 'src' / 'app.py').write_text('VALUE = 1\n', encoding='utf-8')
+        (self.repo / 'tools' / 'ai_loop' / 'templates').mkdir(parents=True)
+        (self.repo / 'tools' / 'ai_loop' / 'templates' / 'STATE.md').write_text('# Template state\n', encoding='utf-8')
+        self.policy = {
+            'tests': {'pass': {'argv': ['{python}', '-c', 'print("ok")'], 'timeout_seconds': 10}},
+            'task_timeout_seconds': 120,
+            'log_tail_bytes': 4096,
+        }
+        (self.repo / 'tools' / 'ai_loop' / 'policy.json').write_text(json.dumps(self.policy), encoding='utf-8')
+        raw_git(self.repo, 'add', '.')
+        raw_git(self.repo, 'commit', '-m', 'baseline')
+        self.bridge = Bridge(self.repo)
+        self.worktree = Path(self.bridge.create_worktree('slot')['worktree'])
+        self.session = str(uuid.uuid4())
+        self.queue = self.repo / '.ai-loop' / 'fake_queue.py'
+        self.queue.write_text(
+            'import sys\n'
+            'print("Warning: message was queued, but could not resume thread 0000: start a local daemon")\n',
+            encoding='utf-8',
+        )
+        self.bridge.bind(str(self.worktree), self.session, check_session=False,
+                         queue_argv=[sys.executable, str(self.queue)])
+        self.addCleanup(self.wait_workers)
+
+    def wait_workers(self):
+        for child in self.bridge._children:
+            child.wait(timeout=15)
+
+    def dispatch_smoke(self, task_id='obs-smoke'):
+        task_path = self.repo / '.ai-loop' / f'{task_id}.md'
+        meta = {'task_id': task_id, 'mode': 'smoke', 'allow_paths': [], 'deny_paths': [],
+                'test_ids': ['pass'], 'skills': []}
+        task_path.write_text('```json\n' + json.dumps(meta) + '\n```\n\nSmoke.\n', encoding='utf-8')
+        run = self.bridge.dispatch(str(task_path), 1, self.session)['run_id']
+        end = time.monotonic() + 12
+        while time.monotonic() < end:
+            state = self.bridge.poll(run)
+            if state['phase'] in {'WAITING', 'HALTED'}:
+                return state
+            time.sleep(.05)
+        self.fail('Timed out waiting for WAITING')
+
+    def test_done_accepts_uppercase_sha256_and_rejects_malformed_hex(self):
+        waiting = self.dispatch_smoke('upper-hash')
+        state = self.bridge.get_run(waiting['run_id'])
+        out = Path(state['output_dir'])
+        result = out / 'round-1-result.md'
+        result.write_text('完成。\n', encoding='utf-8')
+        upper_result = hashlib.sha256(result.read_bytes()).hexdigest().upper()
+        data = {
+            'run_id': state['run_id'],
+            'round': 1,
+            'session_id': state['session_id'],
+            'worktree': str(self.worktree),
+            'task_sha256': state['task_sha256'].upper(),
+            'result_sha256': upper_result,
+        }
+        atomic_json(out / 'round-1.done', data)
+        self.assertTrue(self.bridge.validate_done(state))
+        for bad in ('Z' * 64, 'abc', 12345):
+            atomic_json(out / 'round-1.done', {**data, 'result_sha256': bad})
+            with self.assertRaises(BridgeError):
+                self.bridge.validate_done(state)
+
+    def test_public_exposes_delivery_note_waiting_hint_and_timing(self):
+        waiting = self.dispatch_smoke('obs-note')
+        self.assertIn('could not resume thread', waiting.get('delivery_note', ''))
+        self.assertTrue(waiting.get('waiting_hint'))
+        self.assertIsInstance(waiting.get('elapsed_seconds'), (int, float))
+        self.assertIsInstance(waiting.get('remaining_seconds'), (int, float))
+        state = self.bridge.get_run(waiting['run_id'])
+        state['deadline'] = time.time() - 1
+        self.bridge.save_run(state)
+        end = time.monotonic() + 12
+        halted = self.bridge.poll(waiting['run_id'])
+        while halted['phase'] != 'HALTED' and time.monotonic() < end:
+            time.sleep(.05)
+            halted = self.bridge.poll(waiting['run_id'])
+        self.assertEqual(halted['phase'], 'HALTED')
+        self.assertIn('Desktop timeout', halted['reason'])
+        self.assertIn('resume', halted['reason'].lower())
+
+    def test_clean_worktree_removes_orphan_branch_and_allows_recreate(self):
+        raw_git(self.repo, 'worktree', 'remove', str(self.worktree))
+        with self.assertRaises(BridgeError) as ctx:
+            self.bridge.create_worktree('slot')
+        self.assertIn('worktree-clean', str(ctx.exception))
+        cleaned = self.bridge.clean_worktree('slot')
+        self.assertTrue(cleaned['cleaned'])
+        self.assertTrue(cleaned['deleted_branch'])
+        self.assertIsNone(self.bridge.status()['binding'])
+        recreated = self.bridge.create_worktree('slot')
+        self.assertTrue(Path(recreated['worktree']).is_dir())
+
+    def test_clean_and_reset_refuse_dirty_or_unmerged_or_active_worktree(self):
+        (self.worktree / 'src' / 'app.py').write_text('VALUE = 2\n', encoding='utf-8')
+        with self.assertRaises(BridgeError):
+            self.bridge.reset_worktree('slot')
+        with self.assertRaises(BridgeError):
+            self.bridge.clean_worktree('slot')
+        raw_git(self.worktree, 'checkout', '--', 'src/app.py')
+        raw_git(self.worktree, 'commit', '--allow-empty', '-m', 'unmerged work')
+        with self.assertRaises(BridgeError):
+            self.bridge.reset_worktree('slot')
+        with self.assertRaises(BridgeError):
+            self.bridge.clean_worktree('slot')
+        raw_git(self.worktree, 'reset', '--hard', raw_git(self.repo, 'rev-parse', 'HEAD'))
+        (self.repo / 'src' / 'app.py').write_text('VALUE = 9\n', encoding='utf-8')
+        raw_git(self.repo, 'add', 'src/app.py')
+        raw_git(self.repo, 'commit', '-m', 'advance main')
+        reset_info = self.bridge.reset_worktree('slot')
+        self.assertTrue(reset_info['reset'])
+        self.assertEqual(raw_git(self.worktree, 'rev-parse', 'HEAD'), raw_git(self.repo, 'rev-parse', 'HEAD'))
+        self.assertIsNone(self.bridge.status()['binding'])
+        self.bridge.bind(str(self.worktree), self.session, check_session=False,
+                         queue_argv=[sys.executable, str(self.queue)])
+        waiting = self.dispatch_smoke('active-block')
+        self.assertEqual(waiting['phase'], 'WAITING')
+        with self.assertRaises(BridgeError):
+            self.bridge.reset_worktree('slot')
+        with self.assertRaises(BridgeError):
+            self.bridge.clean_worktree('slot')
+
+    def test_cli_worktree_reset_and_clean_commands(self):
+        req = self.repo / '.ai-loop' / 'wt-op.json'
+        req.write_text(json.dumps({'name': 'slot'}), encoding='utf-8')
+        script = SOURCE / 'bridge.py'
+        reset_res = subprocess.run(
+            [sys.executable, '-X', 'utf8', '-B', str(script), '--repo', str(self.repo),
+             '--call', 'worktree-reset', '--request', str(req)],
+            capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        self.assertEqual(reset_res.returncode, 0, reset_res.stderr)
+        self.assertTrue(json.loads(reset_res.stdout)['reset'])
+        clean_res = subprocess.run(
+            [sys.executable, '-X', 'utf8', '-B', str(script), '--repo', str(self.repo),
+             '--call', 'worktree-clean', '--request', str(req)],
+            capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        self.assertEqual(clean_res.returncode, 0, clean_res.stderr)
+        self.assertTrue(json.loads(clean_res.stdout)['cleaned'])
+
+    def test_handoff_and_rebind_preserve_dirty_worktree_and_enforce_boundaries(self):
+        waiting = self.dispatch_smoke('part-1') if False else None
+        task1 = self.repo / '.ai-loop' / 'part-1.md'
+        task1.write_text('```json\n' + json.dumps({
+            'task_id': 'part-1', 'mode': 'code', 'allow_paths': ['src/'],
+            'deny_paths': [], 'test_ids': ['pass'], 'skills': [],
+        }) + '\n```\n\nPart 1.\n', encoding='utf-8')
+        run1 = self.bridge.dispatch(str(task1), 1, self.session)['run_id']
+        end = time.monotonic() + 12
+        while time.monotonic() < end and self.bridge.poll(run1)['phase'] != 'WAITING':
+            time.sleep(.05)
+        (self.worktree / 'src' / 'app.py').write_text('VALUE = 10\n', encoding='utf-8')
+        info = self.bridge.handoff('Long context reached')
+        self.assertTrue(info['handoff'])
+        self.assertEqual(self.bridge.get_run(run1)['phase'], 'HANDOFF')
+        self.assertTrue(self.bridge.status()['paused'])
+        self.assertIsNone(self.bridge.status()['active'])
+        new_session = str(uuid.uuid4())
+        with self.assertRaises(BridgeError):
+            self.bridge.bind(str(self.worktree), new_session, check_session=False,
+                             queue_argv=[sys.executable, str(self.queue)])
+        bound = self.bridge.bind(str(self.worktree), new_session, handoff=True, check_session=False,
+                                 queue_argv=[sys.executable, str(self.queue)])
+        self.assertTrue(bound['bound'])
+        self.bridge.resume()
+        task2 = self.repo / '.ai-loop' / 'part-2.md'
+        task2.write_text('```json\n' + json.dumps({
+            'task_id': 'part-2', 'mode': 'code', 'allow_paths': ['src/'],
+            'deny_paths': [], 'test_ids': ['pass'], 'skills': [],
+        }) + '\n```\n\nPart 2 continuation.\n', encoding='utf-8')
+        run2 = self.bridge.dispatch(str(task2), 1, new_session)['run_id']
+        end = time.monotonic() + 12
+        while time.monotonic() < end and self.bridge.poll(run2)['phase'] != 'WAITING':
+            time.sleep(.05)
+        (self.worktree / 'src' / 'app.py').write_text('VALUE = 20\n', encoding='utf-8')
+        s2 = self.bridge.get_run(run2)
+        out2 = Path(s2['output_dir'])
+        res2 = out2 / 'round-1-result.md'
+        res2.write_text('续接完成。\n', encoding='utf-8')
+        atomic_json(out2 / 'round-1.done', {
+            'run_id': run2, 'round': 1, 'session_id': new_session,
+            'worktree': str(self.worktree), 'task_sha256': s2['task_sha256'],
+            'result_sha256': hashlib.sha256(res2.read_bytes()).hexdigest(),
+        })
+        self.bridge.verify_and_report(run2)
+        end = time.monotonic() + 12
+        while time.monotonic() < end:
+            done = self.bridge.poll(run2)
+            if done['phase'] in {'PASSED', 'HALTED', 'FAILED'}:
+                break
+            time.sleep(.05)
+        self.assertEqual(done['phase'], 'PASSED', done)
+
+    def test_handoff_refuses_and_halts_on_boundary_violation(self):
+        task1 = self.repo / '.ai-loop' / 'bad-part.md'
+        task1.write_text('```json\n' + json.dumps({
+            'task_id': 'bad-part', 'mode': 'code', 'allow_paths': ['src/'],
+            'deny_paths': [], 'test_ids': ['pass'], 'skills': [],
+        }) + '\n```\n\nBad part.\n', encoding='utf-8')
+        run1 = self.bridge.dispatch(str(task1), 1, self.session)['run_id']
+        end = time.monotonic() + 12
+        while time.monotonic() < end and self.bridge.poll(run1)['phase'] != 'WAITING':
+            time.sleep(.05)
+        (self.worktree / 'outside.txt').write_text('forbidden', encoding='utf-8')
+        with self.assertRaises(BridgeError):
+            self.bridge.handoff('Try handoff with violation')
+        self.assertEqual(self.bridge.get_run(run1)['phase'], 'HALTED')
+        self.assertTrue(self.bridge.status()['halted'])
+
+    def test_cli_handoff_and_rebind_commands(self):
+        task1 = self.repo / '.ai-loop' / 'cli-part.md'
+        task1.write_text('```json\n' + json.dumps({
+            'task_id': 'cli-part', 'mode': 'smoke', 'allow_paths': [],
+            'deny_paths': [], 'test_ids': ['pass'], 'skills': [],
+        }) + '\n```\n\nCLI handoff.\n', encoding='utf-8')
+        run1 = self.bridge.dispatch(str(task1), 1, self.session)['run_id']
+        end = time.monotonic() + 12
+        while time.monotonic() < end and self.bridge.poll(run1)['phase'] != 'WAITING':
+            time.sleep(.05)
+        script = SOURCE / 'bridge.py'
+        req = self.repo / '.ai-loop' / 'handoff.json'
+        req.write_text(json.dumps({'reason': 'Manual context pause'}), encoding='utf-8')
+        res = subprocess.run(
+            [sys.executable, '-X', 'utf8', '-B', str(script), '--repo', str(self.repo),
+             '--call', 'handoff', '--request', str(req)],
+            capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(json.loads(res.stdout)['handoff'])
+
+
+class SyncTests(unittest.TestCase):
+    def setUp(self):
+        temp_root = SOURCE.parents[1] / '.ai-loop' / 'selftests'
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self.temp_dir = Path(tempfile.mkdtemp(prefix='sync-', dir=temp_root))
+        self.addCleanup(cleanup_dir, self.temp_dir)
+        self.src = self.temp_dir / 'control'
+        self.dst = self.temp_dir / 'target-project'
+        self.global_skills = self.temp_dir / 'global-skills'
+        (self.src / 'tools' / 'ai_loop' / 'templates').mkdir(parents=True)
+        (self.src / 'tools' / 'ai_loop' / 'tests').mkdir(parents=True)
+        (self.src / '.agents' / 'workflows').mkdir(parents=True)
+        (self.src / '.agents' / 'skills' / 'ai-loop-controller').mkdir(parents=True)
+        for rel, body in (
+            ('tools/ai_loop/bridge.py', 'BRIDGE_V2\n'),
+            ('tools/ai_loop/core.py', 'CORE_V2\n'),
+            ('tools/ai_loop/worker.py', 'WORKER_V2\n'),
+            ('tools/ai_loop/sync.py', 'SYNC_V2\n'),
+            ('tools/ai_loop/worktree.ps1', 'PS1_V2\n'),
+            ('tools/ai_loop/templates/STATE.md', '# STATE\n'),
+            ('tools/ai_loop/templates/task.md', '# TASK\n'),
+            ('tools/ai_loop/tests/test_bridge.py', '# TESTS\n'),
+            ('.agents/workflows/ai-loop.md', '# WORKFLOW\n'),
+            ('.agents/skills/ai-loop-controller/SKILL.md', '# SKILL V2\n'),
+            ('AGENTS.md', '# CONTROL AGENTS\n'),
+            ('tools/ai_loop/policy.json', '{"tests": {}}\n'),
+        ):
+            (self.src / rel).write_text(body, encoding='utf-8')
+        (self.dst / 'tools' / 'ai_loop').mkdir(parents=True)
+        (self.dst / 'AGENTS.md').write_text('# PROJECT AGENTS\n', encoding='utf-8')
+        (self.dst / 'tools' / 'ai_loop' / 'policy.json').write_text('{"tests": {"custom": {}}}\n', encoding='utf-8')
+        (self.dst / 'tools' / 'ai_loop' / 'core.py').write_text('CORE_V1\n', encoding='utf-8')
+
+    def test_sync_check_and_apply_preserves_project_files_and_syncs_global_skill(self):
+        import sync
+        report = sync.sync_targets(self.src, target_repos=[self.dst], global_skill_dir=self.global_skills, apply=False)
+        self.assertFalse(report['in_sync'])
+        self.assertEqual((self.dst / 'tools' / 'ai_loop' / 'core.py').read_text(encoding='utf-8'), 'CORE_V1\n')
+        applied = sync.sync_targets(self.src, target_repos=[self.dst], global_skill_dir=self.global_skills, apply=True)
+        self.assertTrue(applied['in_sync'])
+        self.assertEqual((self.dst / 'tools' / 'ai_loop' / 'core.py').read_text(encoding='utf-8'), 'CORE_V2\n')
+        self.assertEqual((self.dst / 'AGENTS.md').read_text(encoding='utf-8'), '# PROJECT AGENTS\n')
+        self.assertEqual((self.dst / 'tools' / 'ai_loop' / 'policy.json').read_text(encoding='utf-8'),
+                         '{"tests": {"custom": {}}}\n')
+        self.assertEqual((self.global_skills / 'ai-loop-controller' / 'SKILL.md').read_text(encoding='utf-8'),
+                         '# SKILL V2\n')
+        after = sync.sync_targets(self.src, target_repos=[self.dst],
+                                  global_skill_dir=self.global_skills / 'ai-loop-controller', apply=False)
+        self.assertTrue(after['in_sync'])
+
+    def test_sync_cli_check_exit_codes_and_apply(self):
+        script = SOURCE / 'sync.py'
+        drift = subprocess.run(
+            [sys.executable, '-X', 'utf8', '-B', str(script), '--source', str(self.src),
+             '--target-repo', str(self.dst), '--global-skill-dir', str(self.global_skills), '--json'],
+            capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        self.assertEqual(drift.returncode, 2, drift.stderr)
+        self.assertFalse(json.loads(drift.stdout)['in_sync'])
+        applied = subprocess.run(
+            [sys.executable, '-X', 'utf8', '-B', str(script), '--source', str(self.src),
+             '--target-repo', str(self.dst), '--global-skill-dir', str(self.global_skills), '--apply', '--json'],
+            capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertTrue(json.loads(applied.stdout)['in_sync'])
+
+
 if __name__ == '__main__':
     unittest.main()
