@@ -1,9 +1,9 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [ValidateSet('start', 'reset', 'clean', 'bind', 'rebind', 'handoff', 'stop', 'resume', 'status', 'finish', 'layout')]
+    [ValidateSet('start', 'reset', 'clean', 'bind', 'rebind', 'handoff', 'swap', 'recover', 'stop', 'resume', 'status', 'finish', 'layout')]
     [string]$Action = 'status',
     [ValidatePattern('^[a-z0-9][a-z0-9-]{0,47}$')]
-    [string]$Name = 'desktop-smoke',
+    [string]$Name = 'work',
     [string]$SessionId = '',
     [string]$Reason = '',
     [int]$LeftProcessId,
@@ -19,11 +19,30 @@ $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $bridgePath = Join-Path $PSScriptRoot 'bridge.py'
 $pythonPath = (Get-Command python.exe -ErrorAction Stop).Source
 
-if ($Action -eq 'start') {
+function Resolve-CodexSessionId {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) {
+        throw 'Provide a Codex thread UUID or codex://threads/<UUID> link via -SessionId.'
+    }
+    $trimmed = $Raw.Trim()
+    if ($trimmed -match '^(?i)(?:codex://threads/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#].*)?$') {
+        return $Matches[1].ToLowerInvariant()
+    }
+    throw 'Provide a valid Codex thread UUID or codex://threads/<UUID> link via -SessionId.'
+}
+
+function Write-RequestJson {
+    param([string]$FileName, [hashtable]$Payload)
     $requestDir = Join-Path $repoRoot '.ai-loop/requests'
     New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
-    $requestPath = Join-Path $requestDir 'create-worktree.json'
-    [System.IO.File]::WriteAllText($requestPath, (@{ name = $Name } | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+    $requestPath = Join-Path $requestDir $FileName
+    $json = $Payload | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($requestPath, $json, [System.Text.UTF8Encoding]::new($false))
+    return $requestPath
+}
+
+if ($Action -eq 'start') {
+    $requestPath = Write-RequestJson -FileName 'create-worktree.json' -Payload @{ name = $Name }
     & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call worktree-create --request $requestPath
     if ($LASTEXITCODE -ne 0) { throw 'Worktree creation failed' }
     $worktreePath = Join-Path $repoRoot ".ai-loop/worktrees/$Name"
@@ -37,10 +56,7 @@ if ($Action -eq 'start') {
         & codex app $worktreePath
     }
 } elseif ($Action -eq 'reset' -or $Action -eq 'clean') {
-    $requestDir = Join-Path $repoRoot '.ai-loop/requests'
-    New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
-    $requestPath = Join-Path $requestDir "$Action-worktree.json"
-    [System.IO.File]::WriteAllText($requestPath, (@{ name = $Name } | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+    $requestPath = Write-RequestJson -FileName "$Action-worktree.json" -Payload @{ name = $Name }
     $callAction = "worktree-$Action"
     & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call $callAction --request $requestPath
     if ($LASTEXITCODE -ne 0) { throw "Worktree $Action failed" }
@@ -52,26 +68,44 @@ if ($Action -eq 'start') {
         Write-Output "Worktree and branch ai-loop/$Name cleaned."
     }
 } elseif ($Action -eq 'bind' -or $Action -eq 'rebind') {
-    if ($SessionId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
-        throw 'Provide a valid Codex thread UUID via -SessionId.'
-    }
+    $resolvedSession = Resolve-CodexSessionId -Raw $SessionId
     $worktreePath = Join-Path $repoRoot ".ai-loop/worktrees/$Name"
-    $requestDir = Join-Path $repoRoot '.ai-loop/requests'
-    New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
-    $requestPath = Join-Path $requestDir 'bind-worktree.json'
-    $payload = @{ worktree = $worktreePath; session_id = $SessionId }
+    $payload = @{ worktree = $worktreePath; session_id = $resolvedSession }
     if ($Action -eq 'rebind') { $payload['handoff'] = $true }
-    [System.IO.File]::WriteAllText($requestPath, ($payload | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+    $requestPath = Write-RequestJson -FileName 'bind-worktree.json' -Payload $payload
     & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call bind --request $requestPath
     if ($LASTEXITCODE -ne 0) { throw "Worktree $Action failed" }
 } elseif ($Action -eq 'handoff') {
-    $requestDir = Join-Path $repoRoot '.ai-loop/requests'
-    New-Item -ItemType Directory -Path $requestDir -Force | Out-Null
-    $requestPath = Join-Path $requestDir 'handoff.json'
     $payload = if ($Reason) { @{ reason = $Reason } } else { @{} }
-    [System.IO.File]::WriteAllText($requestPath, ($payload | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+    $requestPath = Write-RequestJson -FileName 'handoff.json' -Payload $payload
     & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call handoff --request $requestPath
     if ($LASTEXITCODE -ne 0) { throw 'Handoff failed' }
+} elseif ($Action -eq 'swap') {
+    $resolvedSession = Resolve-CodexSessionId -Raw $SessionId
+    $handoffPayload = if ($Reason) { @{ reason = $Reason } } else { @{ reason = 'Context swap requested via worktree.ps1' } }
+    $handoffPath = Write-RequestJson -FileName 'handoff.json' -Payload $handoffPayload
+    & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call handoff --request $handoffPath
+    if ($LASTEXITCODE -ne 0) { throw 'Swap step 1 (handoff) failed' }
+
+    $worktreePath = Join-Path $repoRoot ".ai-loop/worktrees/$Name"
+    $bindPath = Write-RequestJson -FileName 'bind-worktree.json' -Payload @{
+        worktree = $worktreePath
+        session_id = $resolvedSession
+        handoff = $true
+    }
+    & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call bind --request $bindPath
+    if ($LASTEXITCODE -ne 0) { throw 'Swap step 2 (rebind) failed' }
+
+    & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call resume
+    if ($LASTEXITCODE -ne 0) { throw 'Swap step 3 (resume) failed' }
+    Write-Output "已切换工位 $Name 至新会话 $resolvedSession 并恢复运行。"
+} elseif ($Action -eq 'recover') {
+    $requestPath = Write-RequestJson -FileName 'recover.json' -Payload @{
+        acknowledgement = 'I stopped the desktop task and inspected the worktree'
+    }
+    & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call recover --request $requestPath
+    if ($LASTEXITCODE -ne 0) { throw 'Controller recover failed' }
+    Write-Output '已完成人工熔断恢复：绑定已清空且控制器保持暂停。请核对干净工位后重新绑定并 resume。'
 } elseif ($Action -eq 'layout') {
     if ($LeftProcessId -le 0 -or $RightProcessId -le 0 -or $LeftProcessId -eq $RightProcessId) {
         throw 'Provide two distinct verified desktop PIDs with visible windows.'
@@ -99,8 +133,19 @@ public static class AiLoopWindows {
     Write-Output 'Inspect the checkpoint, test report and diff. Commit or integrate only after explicit human approval.'
     Write-Output 'No merge, reset, deletion, push or process termination is performed by this helper.'
     Write-Output 'Keep the worktree and .ai-loop evidence until integration is verified; clean removal instructions are in docs/ai-loop-quickstart.md.'
+} elseif ($Action -eq 'status') {
+    $raw = (& $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call status) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw 'Controller status failed' }
+    try {
+        $parsed = $raw | ConvertFrom-Json
+        if ($parsed.summary_zh) { Write-Output "状态：$($parsed.summary_zh)" }
+        if ($parsed.next_action_zh) { Write-Output "下一步：$($parsed.next_action_zh)" }
+    } catch {
+        # Fallback to raw JSON output only.
+    }
+    Write-Output $raw
 } else {
-    $callName = @{ stop = 'pause'; resume = 'resume'; status = 'status' }[$Action]
+    $callName = @{ stop = 'pause'; resume = 'resume' }[$Action]
     & $pythonPath -X utf8 -B $bridgePath --repo $repoRoot --call $callName
     if ($LASTEXITCODE -ne 0) { throw "Controller $callName failed" }
 }

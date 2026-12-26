@@ -1,38 +1,25 @@
-# 双桌面 AI 协作：操作与排障手册
+# DualLoop（双驱闭环）：操作与排障手册
 
 本手册面向人工操作与排障；AI 端硬规则见 [AGENTS.md](../AGENTS.md)，指挥编排流程见 [指挥 Workflow](../.agents/workflows/ai-loop.md)。
 
-## 前置环境与工作模式
+## 日常使用（零敲命令主路径）
 
-- **环境要求**：原生 Windows、Python 3.12（仅标准库）、Git、原生 Windows `codex.exe`（支持 `codex queue --thread <UUID> --message <TEXT>` 与 `--resume`）以及 Antigravity 与 Codex 桌面客户端；链路不经过 WSL，不要把 WSL 的 `HOME` 与 Windows `CODEX_HOME` 混用。
-- **两种启动模式**：
-  - **严格隔离模式（默认）**：由人工执行初始化脚本，Antigravity 全程禁用 `command(*)`、仅使用 MCP 工具。
-  - **受审批代办初始化模式（可选）**：仅在初始化/绑定阶段由人工逐条审批运行 `worktree.ps1` 与 `bridge.py --call bind`，绑定完成后立即切回纯 MCP 控制。
+完成一次 MCP 配置后，日常无需手工敲命令：
 
-## 1. 创建固定 Worktree 槽位（仅做一次）
+1. **说“准备开工”**：Antigravity 调 `ensure_worktree(name="work")` 幂等创建/复用固定工位，并告知工位绝对路径（如 `C:\Users\小晓\Desktop\双驱闭环\.ai-loop\worktrees\work`）。
+2. **贴 Codex 链接**：你在右侧 Codex 桌面固定项目下新建空白聊天（权限设为 **`workspace-write`**，发一句只读消息保存权限），直接把整条 `codex://threads/<UUID>` 链接贴进 Antigravity 聊天框，AI 调 `bind_session` 自动提取 UUID 并完成权限校验绑定。
+3. **自动巡检与 3 轮自愈**：派活后 AI 先短等 **5 秒** 查首帧状态（防未唤醒干等），随后每 **5 分钟** 定时巡检；3 轮内测试失败自动打回重试，仅在**验收通过待合并**、**触发熔断**或**你喊换血**时找你（并伴随 Windows 原生提示音与气泡通知）。
+4. **点头合并与连续干活**：审查 `APPROVED` 后 AI 给你改动要点与 Diff 摘要；你回复**“确认合并”**后 AI 调 `integrate_approved` 本地 `cherry-pick` 合进干净 `main` 并重置 `work` 工位（**绝不自动 `git push`**），默认保留当前 Codex 绑定供连续做下一个小任务。
+5. **半途长上下文换血**：看到后台提示长上下文时直接说“暂停换血”，AI 调 `handoff_session` 归档半成品并按 [交接模板](../tools/ai_loop/templates/handoff.md) 更新 `.ai-loop/STATE.md`；你在 Codex 原 `work` 项目新建空白聊天并把新链接贴回来，AI 调 `bind_session(handoff=true, resume=true)` 一步续接。
 
-```powershell
-Set-Location 'C:\Users\小晓\Desktop\焚决'
-& '.\tools\ai_loop\worktree.ps1' -Action start -Name work
-```
+## 前置环境
 
-- 推荐只建一个固定名称的 Worktree（如 `.ai-loop\worktrees\work`），在 Codex 桌面**只添加这一次项目**，以后无需删目录重加项目（`-Open` 可辅助拉起双端窗口；`-Action layout` 可分屏）。
-- 兼容 Windows PowerShell 5.1 与 PowerShell 7。
+- 原生 Windows、Python 3.12（仅标准库）、Git、原生 Windows `codex.exe`（支持 `codex queue --thread <UUID> --message <TEXT> --resume`），以及 Antigravity 与 Codex 桌面客户端；链路不经过 WSL，不要把 WSL 的 `HOME` 与 Windows `CODEX_HOME` 混用。
+- 仍推荐禁用 `command(*)`、仅授权对应 `mcp(ai-loop/*)`，让所有受控动作走 12 个固定 MCP 工具；解熔断（`recover`）与彻底删工位（`clean`）仅限人工在终端执行。
 
-## 2. 绑定专用 Codex 桌面会话（一行命令完成）
+## 1. 注册 Antigravity MCP（12 个固定受控工具）
 
-1. 在 Codex 桌面该固定项目下**新建空白聊天**，权限设为 **工作区写入（workspace-write）**（切勿使用 `unrestricted`、`disabled` 或完全访问；新版本桌面的 `managed` 仅在 restricted 写入范围限于当前 Worktree 与标准临时目录时才被接受）。
-2. 发送一句只读消息保存权限，从会话链接 `codex://threads/<UUID>` 复制 UUID，直接执行（脚本仅以只读方式核验 `CODEX_HOME` 会话索引与 `state_*.sqlite`，绝不修改数据库）：
-
-```powershell
-& '.\tools\ai_loop\worktree.ps1' -Action bind -Name work -SessionId '<替换为专用桌面 UUID>'
-```
-
-- 如需手写 JSON 传参，也兼容原写法：`python -X utf8 -B '.\tools\ai_loop\bridge.py' --repo 'C:\Users\小晓\Desktop\焚决' --call bind --request '.\.ai-loop\bind.json'`。
-
-## 3. 注册 Antigravity MCP 与权限开关
-
-在 Antigravity 的 MCP 配置文件 `mcpServers` 中合并以下配置（复制到其他业务项目时，同步修改服务名、`--repo` 与 `cwd`）：
+在 Antigravity 的 `mcp_config.json` 中合并以下配置（复制到其他业务项目时，同步修改服务名、`--repo` 与 `cwd`）：
 
 ```json
 {
@@ -41,87 +28,85 @@ Set-Location 'C:\Users\小晓\Desktop\焚决'
       "command": "C:\\Users\\小晓\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
       "args": [
         "-X", "utf8", "-B",
-        "C:\\Users\\小晓\\Desktop\\焚决\\tools\\ai_loop\\bridge.py",
-        "--repo", "C:\\Users\\小晓\\Desktop\\焚决",
+        "C:\\Users\\小晓\\Desktop\\双驱闭环\\tools\\ai_loop\\bridge.py",
+        "--repo", "C:\\Users\\小晓\\Desktop\\双驱闭环",
         "--stdio"
       ],
-      "cwd": "C:\\Users\\小晓\\Desktop\\焚决",
+      "cwd": "C:\\Users\\小晓\\Desktop\\双驱闭环",
       "env": {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
         "CODEX_HOME": "C:\\Users\\小晓\\.codex"
       },
-      "enabledTools": ["dispatch", "poll", "wait", "verify_and_report", "review", "pause", "resume", "status"]
+      "enabledTools": [
+        "dispatch",
+        "poll",
+        "wait",
+        "verify_and_report",
+        "review",
+        "pause",
+        "resume",
+        "status",
+        "ensure_worktree",
+        "bind_session",
+        "handoff_session",
+        "integrate_approved"
+      ]
     }
   }
 }
 ```
 
-- 刷新后确认仅暴露上述 8 个工具。
-- Antigravity 权限配置中禁用 `command(*)`、仅允许 `mcp(ai-loop/*)`，并保留源码只读与当前 Worktree 下 `.ai-loop/requests/`、`STATE.md` 的写入权限（`Deny` 优先于 `Allow`，勿先禁 `mcp(*)`）。
+- 刷新后确认暴露上述 12 个工具；**`recover`、`worktree-clean` 与任意 Shell 绝不在 MCP 工具列表中**。
+- 当底座代码（`tools/ai_loop/*.py` 或 `policy.json`）更新后，`status` 会自动返回 `stale_code: true` 并在中文摘要最前方提示“请先在 Antigravity 刷新 MCP”。
+- `policy.json` 中的 `notifications` 字段控制 Windows 原生提示音与气泡通知开关（默认 `enabled: true`，单测默认无该字段故自动静音；亦可临时设环境变量 `AI_LOOP_DISABLE_NOTIFY=1` 关闭）。
 
-## 4. 验证底座与首轮无害冒烟
+## 2. 命令行备选与人工恢复（`worktree.ps1`）
+
+`tools/ai_loop/worktree.ps1` 兼容 Windows PowerShell 5.1 与 PowerShell 7，默认工位名为 `work`，`-SessionId` 直接接受纯 UUID 或整条 `codex://threads/<UUID>` 链接：
+
+```powershell
+Set-Location 'C:\Users\小晓\Desktop\双驱闭环'
+
+# 查看中文状态摘要与原始 JSON
+.\tools\ai_loop\worktree.ps1 -Action status
+
+# 创建 / 绑定 / 一键换血（依次执行 handoff → rebind → resume）
+.\tools\ai_loop\worktree.ps1 -Action start
+.\tools\ai_loop\worktree.ps1 -Action bind -SessionId 'codex://threads/<UUID>'
+.\tools\ai_loop\worktree.ps1 -Action swap -SessionId 'codex://threads/<新 UUID>' -Reason '长上下文换血'
+
+# 触发安全熔断（HALTED）后：先在 Codex 点击停止并人工核查工作区与报告，再执行恢复
+.\tools\ai_loop\worktree.ps1 -Action recover
+
+# 复用重置或彻底清理工位（均要求无活动轮次、工作区干净且无未合并提交）
+.\tools\ai_loop\worktree.ps1 -Action reset
+.\tools\ai_loop\worktree.ps1 -Action clean
+```
+
+- 窗口排布仍支持 `-Open` 与 `-Action layout -LeftProcessId <PID> -RightProcessId <PID>`。
+- 若需手动验证单测与冒烟：
 
 ```powershell
 python -X utf8 -B -m unittest discover -s tools/ai_loop/tests -p 'test_*.py'
-python -X utf8 -B '.\tools\ai_loop\bridge.py' --repo 'C:\Users\小晓\Desktop\焚决' --call make-smoke
+python -X utf8 -B '.\tools\ai_loop\bridge.py' --repo 'C:\Users\小晓\Desktop\双驱闭环' --call make-smoke
 ```
 
-- `dispatch` 同时兼容主控 `.ai-loop/` 与当前绑定 Worktree 的 `.ai-loop/requests/`（相对路径优先匹配主控 `.ai-loop/`，未找到时回退匹配绑定 Worktree 的 `.ai-loop/requests/`）。
-- 投递、等待、验收与审查流程按 [指挥 Workflow](../.agents/workflows/ai-loop.md) 执行。亦可由人用 CLI 逐条调用：`--call <工具名> --request <JSON参数文件>`。
-- 接入业务项目后，由人工审查并扩展 [policy.json](../tools/ai_loop/policy.json) 的固定测试 `argv` 白名单。
+## 3. 常见排障
 
-## 5. 暂停、恢复与常见排障
+- **`delivery_note` 含 `could not resume thread` 警告**：说明 CLI 未连到独立 daemon，但消息已入队。此时 `poll`/`wait` 会附带 `waiting_hint`、`elapsed_seconds` 与 `remaining_seconds`；请检查右侧 Codex 桌面是否停在审批弹窗或未激活对应线程，点批准/激活即可，勿重复派单。
+- **合并冲突（`integrate_approved` 报错）**：工具会自动执行 `cherry-pick --abort` 保持 `main` 干净且无 `CHERRY_PICK_HEAD` 残留，请按报错提示人工处理冲突。
+- **过程产物位置**：可信状态与五份轮次产物位于主控 `.ai-loop/runs/<run_id>/`（`round-N-report.md` 已内联执行摘要）。
 
-- **过程产物位置**：可信状态与五份轮次产物位于主控 `.ai-loop/runs/<run_id>/`（`round-N-report.md` 已内联执行摘要，超长截断并标明原件路径）；测试日志末尾保留上限由 `policy.json` 的 `log_tail_bytes` 控制。
-- **长上下文半途暂停换血（保留未合并半成品）**：
-  1. 人工在后台看到“长上下文”时通知 Antigravity `pause`（如右侧仍在运行则点击 Codex 停止），Antigravity 将进度与半成品状态更新进 `.ai-loop/STATE.md`。
-  2. 若存在未结束轮次，执行 `handoff` 安全归档（若检测到越界改文件会自动转为 `HALTED`）：
-     ```powershell
-     & '.\tools\ai_loop\worktree.ps1' -Action handoff -Name work -Reason '长上下文暂停换血'
-     ```
-  3. 在 Codex 同一个固定项目下新建空白聊天（`workspace-write` + 一句只读消息），用 `-Action rebind` 带半成品改动切换绑定并恢复：
-     ```powershell
-     & '.\tools\ai_loop\worktree.ps1' -Action rebind -Name work -SessionId '<新会话 UUID>'
-     & '.\tools\ai_loop\worktree.ps1' -Action resume
-     ```
-  4. Antigravity 使用 `prompt-teacher` 与 `.ai-loop/STATE.md` 生成接棒任务单派发给新会话继续。
-- **`delivery_note` local daemon 警告**：若 `poll`/`wait` 或 `state.json` 的 `delivery_note` 出现 `Warning: message was queued, but could not resume thread ...: start a local daemon or specify a server with --remote`（此时返回也会附带 `waiting_hint`、`elapsed_seconds` 与 `remaining_seconds`），表示 CLI 未连到独立 daemon，但消息已入队，**通常不影响 Codex 桌面端自动消费**。若长时间停在 `WAITING` 且 Worktree 无动作，请检查右侧 Codex 桌面是否停在权限审批弹窗或未激活对应线程，在桌面点击批准/激活即可，不要重复派单。
-- **熔断恢复（`recover`）**：确认先在 Codex 桌面停止任务并检查工作区与报告后，执行人工恢复：
+## 4. 新项目一键接入与跨项目同步（`sync.py`）
 
 ```powershell
-'{"acknowledgement":"I stopped the desktop task and inspected the worktree"}' | Set-Content -Encoding utf8 '.\.ai-loop\recover.json'
-python -X utf8 -B '.\tools\ai_loop\bridge.py' --repo 'C:\Users\小晓\Desktop\焚决' --call recover --request '.\.ai-loop\recover.json'
-```
+# 新项目一键初始化（只读预检，退出码 2 表示有缺失）
+python -X utf8 -B '.\tools\ai_loop\sync.py' --target-repo '<新项目路径>' --init
 
-  恢复会保留历史记录、清除绑定并保持暂停状态；须更换干净 Worktree 并重新绑定后再调用 `resume`。
+# 确认后原子写入底座、模板（含 handoff.md）、补齐缺失的 AGENTS.md / policy.json / .gitignore，并打印 12 工具 MCP 配置片段（绝不覆盖已有项目文件）
+python -X utf8 -B '.\tools\ai_loop\sync.py' --target-repo '<新项目路径>' --init --apply
 
-## 6. 手工集成与收尾清理
-
-- 安全 `checkpoint` 保存在本地 `refs/ai-loop/checkpoints/<run_id>`，不移动工作分支 `HEAD`。
-- 审查 `APPROVED` 且主分支工作区干净后，由人工二选一集成（切勿混用）：
-  - 集成快照：`git -c core.quotepath=false cherry-pick <已批准的checkpoint提交SHA>`
-  - 分支合并：在执行分支提交审查通过的文件后人工合并。
-- 确认集成完毕且保存 `.ai-loop/STATE.md` 后，可按需要**复用固定槽位**或**安全清理 Worktree 与同名分支**（两者均要求无活动轮次、工作区干净且无未合并提交）：
-
-```powershell
-# 方式一：复用固定 Worktree 槽位（推荐：合并回 main 后将工作区拉齐到最新 main，保留 Codex 已加好的项目目录，随后新建空白聊天并 `-Action bind`）
-.\tools\ai_loop\worktree.ps1 -Action reset -Name work
-
-# 方式二：彻底清理 Worktree 与 ai-loop/<任务名> 分支（也支持仅清理手工删目录后遗留的孤立分支）
-.\tools\ai_loop\worktree.ps1 -Action clean -Name work
-```
-
-- 收尾后遵循 [AGENTS.md](../AGENTS.md) 的换血铁律：双端均开新会话重读状态并重新绑定。
-
-## 7. 跨项目与全局 Skill 同步核查
-
-底座更新后，可通过只读校验与显式同步命令避免业务项目或全局技能目录漏同步（默认仅 `--check` 只读审计，不修改 `AGENTS.md`、`policy.json` 与 `.ai-loop/`）：
-
-```powershell
-# 只读核对差异（有漂移时退出码为 2）
-python -X utf8 -B '.\tools\ai_loop\sync.py' --target-repo '<业务项目路径>' --global-skill-dir '<全局技能目录>'
-
-# 确认后执行原子覆盖（仅同步底座引擎、模板、测试与工作流/Skill）
+# 后续版本升级同步（仅同步底座与可选全局 Skill，保留项目自有 AGENTS.md 与 policy.json）
 python -X utf8 -B '.\tools\ai_loop\sync.py' --target-repo '<业务项目路径>' --global-skill-dir '<全局技能目录>' --apply
 ```

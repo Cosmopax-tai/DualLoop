@@ -22,7 +22,17 @@ TOOLS = {
         'note': {'type': 'string'}}, ['run_id', 'decision']),
     'pause': ('暂停新派发；正在生成的桌面任务需点击停止。', {}, []),
     'resume': ('恢复普通暂停；安全熔断不能通过此接口解除。', {}, []),
-    'status': ('查看控制器、绑定会话及轮次索引。', {}, []),
+    'status': ('查看控制器、绑定会话、代码过期自检与中文摘要。', {}, []),
+    'ensure_worktree': ('幂等创建或复用固定 Worktree 槽位（默认 work）。', {
+        'name': {'type': 'string'}}, []),
+    'bind_session': ('绑定 Codex 桌面会话（支持 UUID 或 codex://threads/ 链接），强制校验 workspace-write 权限。', {
+        'session_id': {'type': 'string'}, 'name': {'type': 'string'},
+        'handoff': {'type': 'boolean'}, 'resume': {'type': 'boolean'}}, ['session_id']),
+    'handoff_session': ('安全暂停并归档当前轮次以保留半成品供新会话接棒；若越界则立即熔断。', {
+        'reason': {'type': 'string'}}, []),
+    'integrate_approved': ('在用户明确确认后，将已 APPROVED 的 checkpoint 本地 cherry-pick 合入干净 main 并同步 work 工位（绝不自动 push）。', {
+        'run_id': {'type': 'string'}, 'confirm': {'type': 'boolean'},
+        'reset_worktree': {'type': 'boolean'}, 'preserve_binding': {'type': 'boolean'}}, ['run_id', 'confirm']),
 }
 
 
@@ -32,7 +42,7 @@ def call_tool(bridge, name, arguments):
     _, properties, required = TOOLS[name]
     if set(arguments) - set(properties) or set(required) - set(arguments):
         raise BridgeError('Unexpected or missing tool arguments')
-    types = {'string': (str,), 'integer': (int,), 'number': (int, float)}
+    types = {'string': (str,), 'integer': (int,), 'number': (int, float), 'boolean': (bool,)}
     for key, value in arguments.items():
         rule = properties[key]
         if type(value) not in types[rule['type']]:
@@ -87,7 +97,7 @@ def serve(bridge):
                 supported = {'2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'}
                 result = {'protocolVersion': requested if requested in supported else '2024-11-05',
                           'capabilities': {'tools': {'listChanged': False}},
-                          'serverInfo': {'name': 'ai-loop', 'version': '1.0.0'}}
+                          'serverInfo': {'name': 'ai-loop', 'version': '1.1.0'}}
             elif method == 'ping':
                 result = {}
             elif method == 'tools/list':

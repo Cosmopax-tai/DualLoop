@@ -141,6 +141,87 @@ def canonical_path(path):
     return os.path.normcase(text).rstrip('\\/')
 
 
+def normalize_session_id(raw):
+    """Accept an exact UUID or codex://threads/<UUID> URI and return lowercase canonical UUID."""
+    if not isinstance(raw, str):
+        raise BridgeError('Session must be a valid UUID or codex://threads/<UUID> link')
+    match = re.fullmatch(
+        r'(?:codex://threads/)?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/?#].*)?',
+        raw.strip(),
+        re.IGNORECASE,
+    )
+    if not match:
+        raise BridgeError('Session must be a valid UUID or codex://threads/<UUID> link')
+    return str(uuid.UUID(match.group(1)))
+
+
+_NOTIFY_PS_SCRIPT = (
+    "Add-Type -AssemblyName System.Windows.Forms; "
+    "Add-Type -AssemblyName System.Drawing; "
+    "$n = New-Object System.Windows.Forms.NotifyIcon; "
+    "$n.Icon = if ($env:AI_LOOP_NOTIFY_ICON -eq 'error') { [System.Drawing.SystemIcons]::Error } else { [System.Drawing.SystemIcons]::Information }; "
+    "$n.BalloonTipIcon = if ($env:AI_LOOP_NOTIFY_ICON -eq 'error') { [System.Windows.Forms.ToolTipIcon]::Error } else { [System.Windows.Forms.ToolTipIcon]::Info }; "
+    "$n.BalloonTipTitle = $env:AI_LOOP_NOTIFY_TITLE; "
+    "$n.BalloonTipText = $env:AI_LOOP_NOTIFY_BODY; "
+    "$n.Visible = $true; "
+    "$n.ShowBalloonTip(4000); "
+    "Start-Sleep -Milliseconds 4500; "
+    "$n.Dispose()"
+)
+
+
+def _send_windows_notification(title, message, *, sound=True, toast=True, level='info'):
+    """Fire-and-forget native Windows sound and tray balloon notification without third-party dependencies."""
+    if os.name != 'nt':
+        return False
+    triggered = False
+    if sound:
+        def _beep():
+            try:
+                import winsound
+                flag = winsound.MB_ICONHAND if level == 'error' else winsound.MB_ICONASTERISK
+                winsound.MessageBeep(flag)
+            except Exception:
+                pass
+        threading.Thread(target=_beep, daemon=True).start()
+        triggered = True
+    if toast:
+        ps = shutil.which('powershell.exe')
+        if ps:
+            env = {
+                **utf8_env(),
+                'AI_LOOP_NOTIFY_TITLE': str(title)[:120],
+                'AI_LOOP_NOTIFY_BODY': str(message)[:240],
+                'AI_LOOP_NOTIFY_ICON': 'error' if level == 'error' else 'info',
+            }
+            flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            notify_cwd = os.environ.get('SystemRoot') or os.environ.get('TEMP') or None
+            subprocess.Popen(
+                [ps, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', _NOTIFY_PS_SCRIPT],
+                cwd=notify_cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                shell=False, creationflags=flags,
+            )
+            triggered = True
+    return triggered
+
+
+def notify_event(policy, title, message, level='info'):
+    if os.environ.get('AI_LOOP_DISABLE_NOTIFY') == '1':
+        return False
+    cfg = policy.get('notifications') if isinstance(policy, dict) else None
+    if not isinstance(cfg, dict) or cfg.get('enabled') is not True:
+        return False
+    sound = cfg.get('sound', True) is True
+    toast = cfg.get('toast', True) is True
+    if not sound and not toast:
+        return False
+    try:
+        return bool(_send_windows_notification(title, message, sound=sound, toast=toast, level=level))
+    except Exception:
+        return False
+
+
 def find_native_codex():
     """Locate native codex.exe on PATH or inside npm's platform vendor package; never return .cmd/Shell wrappers."""
     executable = shutil.which('codex.exe')
@@ -358,6 +439,13 @@ class Bridge:
         self.board_path = self.home / 'controller.json'
         self.policy_path = self.repo / 'tools' / 'ai_loop' / 'policy.json'
         self._children = []
+        self._boot_hashes = self.trusted_hashes()
+
+    def _safe_policy(self):
+        try:
+            return self.policy()
+        except (BridgeError, OSError, ValueError, TypeError):
+            return {}
 
     def lock(self):
         return FileLock(self.home / 'controller.lock')
@@ -424,7 +512,28 @@ class Bridge:
         return {'worktree': str(path), 'branch': branch,
                 'instruction': 'Open this same path in both desktop apps, then bind a dedicated session.'}
 
-    def reset_worktree(self, name):
+    def ensure_worktree(self, name='work'):
+        """Idempotently create or reuse a linked worktree slot for the controller."""
+        self._validate_worktree_name(name)
+        path = self.home / 'worktrees' / name
+        branch = 'ai-loop/' + name
+        if path.exists():
+            worktree = self._assert_linked_worktree(path)
+            state_file = worktree / '.ai-loop' / 'STATE.md'
+            template = self.repo / 'tools' / 'ai_loop' / 'templates' / 'STATE.md'
+            if not state_file.exists() and template.exists():
+                atomic_text(state_file, template.read_text(encoding='utf-8'))
+            return {
+                'worktree': str(worktree),
+                'branch': branch,
+                'created': False,
+                'reused': True,
+                'instruction': 'Reuse this same path in both desktop apps; bind a Codex session if needed.',
+            }
+        created = self.create_worktree(name)
+        return {**created, 'created': True, 'reused': False}
+
+    def reset_worktree(self, name, *, preserve_binding=False):
         """Safely fast-forward/reset a clean, integrated worktree slot to controller HEAD for reuse."""
         self._validate_worktree_name(name)
         path = self.home / 'worktrees' / name
@@ -449,16 +558,23 @@ class Bridge:
             if not state_file.exists() and template.exists():
                 atomic_text(state_file, template.read_text(encoding='utf-8'))
             binding = board.get('binding')
-            binding_cleared = bool(binding and canonical_path(binding['worktree']) == canonical_path(worktree))
+            binding_matches = bool(binding and canonical_path(binding['worktree']) == canonical_path(worktree))
+            binding_cleared = bool(binding_matches and not preserve_binding)
             if binding_cleared:
                 board['binding'] = None
-            if board.get('handoff_worktree') and canonical_path(board['handoff_worktree']) == canonical_path(worktree):
+            handoff_cleared = bool(
+                board.get('handoff_worktree') and canonical_path(board['handoff_worktree']) == canonical_path(worktree)
+            )
+            if handoff_cleared:
                 board['handoff_worktree'] = None
-            if binding_cleared or board.get('handoff_worktree') is None:
+            if binding_cleared or handoff_cleared:
                 atomic_json(self.board_path, board)
         return {'reset': True, 'worktree': str(worktree), 'branch': branch, 'head': head,
                 'binding_cleared': binding_cleared,
-                'instruction': 'Open a new blank chat in Codex desktop (workspace-write) for this existing worktree folder, then run bind.'}
+                'binding_preserved': bool(binding_matches and preserve_binding),
+                'instruction': ('Worktree slot reset to controller HEAD; existing Codex binding preserved.'
+                                if (binding_matches and preserve_binding)
+                                else 'Open a new blank chat in Codex desktop (workspace-write) for this existing worktree folder, then run bind.')}
 
     def clean_worktree(self, name):
         """Safely remove an integrated, clean worktree and its ai-loop/<name> branch."""
@@ -500,10 +616,7 @@ class Bridge:
         """Human-only setup. check_session/queue_argv are never exposed through MCP."""
         if type(handoff) is not bool:
             raise BridgeError('handoff must be a boolean')
-        try:
-            session_id = str(uuid.UUID(session_id))
-        except (ValueError, TypeError) as exc:
-            raise BridgeError('Session must be an exact UUID') from exc
+        session_id = normalize_session_id(session_id)
         worktree = self._assert_linked_worktree(worktree)
         dirty = bool(git(worktree, 'status', '--porcelain', '--untracked-files=all').strip())
         if dirty and not handoff:
@@ -593,6 +706,133 @@ class Bridge:
                 'previous_run_id': active_id,
                 'instruction': 'Open a new blank chat in Codex desktop on this worktree, run rebind with the new session_id, update STATE.md, and resume.'}
 
+    def bind_session(self, session_id, name='work', handoff=False, resume=False):
+        """Controlled MCP wrapper that always enforces Codex session metadata verification."""
+        self._validate_worktree_name(name)
+        if type(handoff) is not bool or type(resume) is not bool:
+            raise BridgeError('handoff and resume must be booleans')
+        path = self.home / 'worktrees' / name
+        if not path.exists():
+            raise BridgeError('Worktree does not exist; call ensure_worktree first')
+        result = self.bind(str(path), session_id, handoff=handoff, check_session=True)
+        resumed = False
+        if resume:
+            self.resume()
+            resumed = True
+        return {**result, 'resumed': resumed}
+
+    def handoff_session(self, reason='Human context handoff requested'):
+        """Controlled MCP wrapper for safe context handoff."""
+        result = self.handoff(reason=reason)
+        return {**result, 'handoff_template': 'tools/ai_loop/templates/handoff.md'}
+
+    def integrate_approved(self, run_id, confirm, reset_worktree=True, preserve_binding=True):
+        """Controlled local cherry-pick of an explicitly approved checkpoint into clean main; never pushes."""
+        if type(confirm) is not bool or type(reset_worktree) is not bool or type(preserve_binding) is not bool:
+            raise BridgeError('confirm, reset_worktree, and preserve_binding must be booleans')
+        if confirm is not True:
+            raise BridgeError('Explicit human confirmation is required before integrating into main')
+        with self.lock():
+            board = self.board()
+            if board['halted']:
+                raise BridgeError('Safety halt active; inspect and run recover manually')
+            if board['active']:
+                raise BridgeError('Cannot integrate while a round is active')
+            state = self.get_run(run_id)
+            if state.get('integrated_commit'):
+                return {
+                    'integrated': True,
+                    'already_integrated': True,
+                    'run_id': run_id,
+                    'checkpoint': state.get('checkpoint'),
+                    'branch': state.get('integrated_branch'),
+                    'commit': state['integrated_commit'],
+                    'worktree_reset': state.get('integrated_reset', False),
+                    'binding_preserved': bool(board.get('binding')),
+                    'pushed': False,
+                }
+            if state['phase'] != 'APPROVED':
+                raise BridgeError('Only APPROVED rounds can be integrated')
+            checkpoint_sha = state.get('checkpoint')
+            if not checkpoint_sha:
+                raise BridgeError('Approved round is missing checkpoint SHA')
+            ref_sha = git(self.repo, 'rev-parse', '--verify', 'refs/ai-loop/checkpoints/' + run_id, check=False).strip()
+            if not ref_sha or ref_sha != checkpoint_sha:
+                raise BridgeError('Checkpoint ref does not match approved run state')
+            changes, violations = self.inspect_changes(state)
+            if violations or self.working_fingerprint(state) != state.get('verified_fingerprint'):
+                raise BridgeError('Worktree changed after verification; refusing to integrate stale checkpoint')
+            diff_files = git(self.repo, 'diff-tree', '--no-commit-id', '--name-only', '-r',
+                             state['base_head'], checkpoint_sha).strip()
+            if not diff_files:
+                raise BridgeError('Approved checkpoint has no code changes to integrate')
+            branch_name = git(self.repo, 'symbolic-ref', '--short', 'HEAD', check=False).strip()
+            if not branch_name:
+                raise BridgeError('Controller repository must be on a named branch before integration')
+            git_dir = Path(git(self.repo, 'rev-parse', '--path-format=absolute', '--git-dir').strip())
+            for marker in ('CHERRY_PICK_HEAD', 'MERGE_HEAD', 'REBASE_HEAD'):
+                if (git_dir / marker).exists():
+                    raise BridgeError(f'Controller repository has unfinished Git operation: {marker}')
+            if git(self.repo, 'status', '--porcelain', '--untracked-files=all').strip():
+                raise BridgeError('Controller repository working tree must be clean before integration')
+            try:
+                git(self.repo, 'cherry-pick', checkpoint_sha)
+            except BridgeError as exc:
+                git(self.repo, 'cherry-pick', '--abort', check=False)
+                raise BridgeError('Cherry-pick conflict or failure; rolled back cleanly: ' + str(exc)) from exc
+            integrated_commit = git(self.repo, 'rev-parse', 'HEAD').strip()
+            did_reset = False
+            binding_preserved = bool(board.get('binding'))
+            if reset_worktree:
+                worktree = self._assert_linked_worktree(state['worktree'])
+                wt_branch = 'ai-loop/' + worktree.name
+                untracked = git_paths(worktree, 'ls-files', '--others', '--exclude-standard', '-z')
+                change_set = {p.casefold() for p in changes}
+                git(worktree, 'reset', '--hard', state['base_head'])
+                for rel in untracked:
+                    if rel.casefold() in change_set:
+                        target = worktree / rel
+                        no_links(target, worktree)
+                        if target.is_file():
+                            target.unlink()
+                if git(worktree, 'status', '--porcelain', '--untracked-files=all').strip():
+                    raise BridgeError('Worktree still dirty after integration reset; inspect manually')
+                git(worktree, 'checkout', '-B', wt_branch, integrated_commit)
+                for sub in ('runs', 'requests'):
+                    sub_dir = worktree / '.ai-loop' / sub
+                    if sub_dir.exists():
+                        no_links(sub_dir, worktree)
+                        shutil.rmtree(sub_dir)
+                state_file = worktree / '.ai-loop' / 'STATE.md'
+                template = self.repo / 'tools' / 'ai_loop' / 'templates' / 'STATE.md'
+                if not state_file.exists() and template.exists():
+                    atomic_text(state_file, template.read_text(encoding='utf-8'))
+                binding = board.get('binding')
+                if not preserve_binding and binding and canonical_path(binding['worktree']) == canonical_path(worktree):
+                    board['binding'] = None
+                    binding_preserved = False
+                if board.get('handoff_worktree') and canonical_path(board['handoff_worktree']) == canonical_path(worktree):
+                    board['handoff_worktree'] = None
+                did_reset = True
+            state['integrated_commit'] = integrated_commit
+            state['integrated_branch'] = branch_name
+            state['integrated_at'] = time.time()
+            state['integrated_reset'] = did_reset
+            self.save_run(state)
+            atomic_json(self.board_path, board)
+        return {
+            'integrated': True,
+            'already_integrated': False,
+            'run_id': run_id,
+            'checkpoint': checkpoint_sha,
+            'branch': branch_name,
+            'commit': integrated_commit,
+            'worktree_reset': did_reset,
+            'binding_preserved': binding_preserved,
+            'pushed': False,
+            'message_zh': f'已将审查通过的改动合入 {branch_name}（{integrated_commit[:7]}），未执行 git push。',
+        }
+
     def run_path(self, run_id):
         try:
             run_id = str(uuid.UUID(run_id))
@@ -649,6 +889,7 @@ class Bridge:
     def dispatch(self, task_path, round, session_id):
         if type(round) is not int or not 1 <= round <= 3:
             raise BridgeError('round must be 1, 2, or 3')
+        session_id = normalize_session_id(session_id)
         policy = self.policy()
         with self.lock():
             board = self.board()
@@ -845,6 +1086,7 @@ class Bridge:
 
     def poll(self, run_id):
         abort = False
+        ready_notify = None
         with self.lock():
             state = self.get_run(run_id)
             if state['phase'] == 'WAITING':
@@ -870,6 +1112,7 @@ class Bridge:
                             state['phase'] = 'READY'
                             state['received_at'] = time.time()
                             self.save_run(state)
+                            ready_notify = (state['task_id'], state['round'])
                     except (BridgeError, ValueError, OSError) as exc:
                         state.update(phase='FINALIZING', reason='Invalid completion signal: ' + str(exc))
                         self.save_run(state)
@@ -890,6 +1133,10 @@ class Bridge:
                     abort = True
         if abort:
             self.launch(run_id, 'abort')
+        if ready_notify is not None:
+            task_id, rnd = ready_notify
+            notify_event(self._safe_policy(), 'DualLoop：Codex 已交卷',
+                         f'{task_id} 第 {rnd} 轮已提交 .done，等待宿主验收。', level='info')
         return self.public(self.get_run(run_id))
 
     def wait(self, run_id, seconds=10):
@@ -1068,6 +1315,7 @@ class Bridge:
             except (OSError, ValueError, BridgeError) as exc:
                 state['mirror_errors'].append(str(exc))
         # Terminal status is published only after every artifact is durable.
+        published = False
         with self.lock():
             board = self.board()
             if self.get_run(state['run_id']).get('worker_token') != state.get('worker_token'):
@@ -1076,6 +1324,16 @@ class Bridge:
                 board['halted'] = True
             self.save_run(state)
             atomic_json(self.board_path, board)
+            published = True
+        if published and state['phase'] in ('PASSED', 'FAILED', 'HALTED'):
+            labels = {'PASSED': '宿主验收通过', 'FAILED': '宿主测试未通过', 'HALTED': '安全熔断'}
+            level = 'error' if state['phase'] == 'HALTED' else 'info'
+            notify_event(
+                self._safe_policy(),
+                f"DualLoop：{labels[state['phase']]}",
+                f"{state['task_id']} 第 {n} 轮：{state['reason']}",
+                level=level,
+            )
 
     def review(self, run_id, decision, note=''):
         if decision not in ('approve', 'retry', 'halt') or not isinstance(note, str) or len(note) > 4000:
@@ -1124,6 +1382,45 @@ class Bridge:
     def status(self):
         board = self.board()
         binding = board['binding']
-        return {'paused': board['paused'], 'halted': board['halted'], 'active': board['active'],
+        current_hashes = self.trusted_hashes()
+        stale_keys = [
+            key for key in set(self._boot_hashes) | set(current_hashes)
+            if self._boot_hashes.get(key) != current_hashes.get(key)
+        ]
+        stale_files = sorted({Path(key).name for key in stale_keys})
+        stale_code = bool(stale_files)
+        active_id = board['active']
+        active_phase = None
+        if active_id:
+            try:
+                active_phase = self.get_run(active_id).get('phase')
+            except BridgeError:
+                active_phase = 'UNKNOWN'
+        if board['halted']:
+            base_summary = '已触发安全熔断（HALTED）'
+            next_action = '请先在 Codex 桌面点击停止并检查报告与工作区，再运行 worktree.ps1 -Action recover 恢复。'
+        elif board['paused']:
+            base_summary = '控制器已暂停（PAUSED）'
+            next_action = '确认交接或换绑完成后，调用 resume（或 bind_session(..., resume=true)）恢复。'
+        elif active_id:
+            base_summary = f'存在活动轮次 {active_id[:8]}（{active_phase}）'
+            next_action = '使用 wait/poll 跟踪当前轮次状态，完成后执行验收与审查。'
+        elif not binding:
+            base_summary = '尚未绑定 Codex 桌面会话（未绑定）'
+            next_action = '先调用 ensure_worktree 建立固定工位，并在 Codex 新建空白聊天后贴入会话链接完成 bind_session。'
+        else:
+            slot = Path(binding['worktree']).name
+            base_summary = f'已绑定 {slot} 工位，当前空闲，可派发新任务'
+            next_action = '可直接编写任务单并调用 dispatch 派发下一子任务；如需换血可直接贴入新会话链接。'
+        if stale_code:
+            summary_zh = f'【底座代码已更新，请先在 Antigravity 刷新 MCP】{base_summary}'
+            next_action = f'检测到变更文件（{", ".join(stale_files)}），请先刷新 MCP 再继续；随后：{next_action}'
+        else:
+            summary_zh = base_summary
+        return {'paused': board['paused'], 'halted': board['halted'], 'active': active_id,
                 'binding': {k: binding[k] for k in ('worktree', 'session_id', 'codex_home')} if binding else None,
-                'rounds': board['rounds']}
+                'rounds': board['rounds'],
+                'stale_code': stale_code,
+                'stale_files': stale_files,
+                'summary_zh': summary_zh,
+                'next_action_zh': next_action}
