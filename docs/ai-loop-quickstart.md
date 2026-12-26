@@ -6,7 +6,7 @@
 
 完成一次 MCP 配置后，日常无需手工敲命令：
 
-1. **说“准备开工”**：Antigravity 调 `ensure_worktree(name="work")` 幂等创建/复用固定工位，并告知工位绝对路径（如 `C:\Users\小晓\Desktop\双驱闭环\.ai-loop\worktrees\work`）。
+1. **说“准备开工”**：Antigravity 调 `ensure_worktree(name="work")` 幂等创建/复用固定工位，并告知工位绝对路径（如 `C:\path\to\DualLoop\.ai-loop\worktrees\work`）。
 2. **贴 Codex 链接**：你在右侧 Codex 桌面固定项目下新建空白聊天（权限设为 **`workspace-write`**，发一句只读消息保存权限），直接把整条 `codex://threads/<UUID>` 链接贴进 Antigravity 聊天框，AI 调 `bind_session` 自动提取 UUID 并完成权限校验绑定。
 3. **自动巡检与 3 轮自愈**：派活后 AI 先短等 **5 秒** 查首帧状态（防未唤醒干等），随后每 **5 分钟** 定时巡检；3 轮内测试失败自动打回重试，仅在**验收通过待合并**、**触发熔断**或**你喊换血**时找你（并伴随 Windows 原生提示音与气泡通知）。
 4. **点头合并与连续干活**：审查 `APPROVED` 后 AI 给你改动要点与 Diff 摘要；你回复**“确认合并”**后 AI 调 `integrate_approved` 本地 `cherry-pick` 合进干净 `main` 并重置 `work` 工位（**绝不自动 `git push`**），默认保留当前 Codex 绑定供连续做下一个小任务。
@@ -25,18 +25,18 @@
 {
   "mcpServers": {
     "ai-loop": {
-      "command": "C:\\Users\\小晓\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "command": "C:\\Users\\<USER>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
       "args": [
         "-X", "utf8", "-B",
-        "C:\\Users\\小晓\\Desktop\\双驱闭环\\tools\\ai_loop\\bridge.py",
-        "--repo", "C:\\Users\\小晓\\Desktop\\双驱闭环",
+        "C:\\path\\to\\DualLoop\\tools\\ai_loop\\bridge.py",
+        "--repo", "C:\\path\\to\\DualLoop",
         "--stdio"
       ],
-      "cwd": "C:\\Users\\小晓\\Desktop\\双驱闭环",
+      "cwd": "C:\\path\\to\\DualLoop",
       "env": {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
-        "CODEX_HOME": "C:\\Users\\小晓\\.codex"
+        "CODEX_HOME": "C:\\Users\\<USER>\\.codex"
       },
       "enabledTools": [
         "dispatch",
@@ -66,7 +66,7 @@
 `tools/ai_loop/worktree.ps1` 兼容 Windows PowerShell 5.1 与 PowerShell 7，默认工位名为 `work`，`-SessionId` 直接接受纯 UUID 或整条 `codex://threads/<UUID>` 链接：
 
 ```powershell
-Set-Location 'C:\Users\小晓\Desktop\双驱闭环'
+Set-Location 'C:\path\to\DualLoop'
 
 # 查看中文状态摘要与原始 JSON
 .\tools\ai_loop\worktree.ps1 -Action status
@@ -89,7 +89,7 @@ Set-Location 'C:\Users\小晓\Desktop\双驱闭环'
 
 ```powershell
 python -X utf8 -B -m unittest discover -s tools/ai_loop/tests -p 'test_*.py'
-python -X utf8 -B '.\tools\ai_loop\bridge.py' --repo 'C:\Users\小晓\Desktop\双驱闭环' --call make-smoke
+python -X utf8 -B '.\tools\ai_loop\bridge.py' --repo 'C:\path\to\DualLoop' --call make-smoke
 ```
 
 ## 3. 常见排障
